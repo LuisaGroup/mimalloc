@@ -6,6 +6,7 @@ terms of the MIT license. A copy of the license can be found in the file
 -----------------------------------------------------------------------------*/
 #include "mimalloc.h"
 #include "mimalloc/prim/prim.h"  // mi_prim_out_stderr
+#include "mimalloc/prim/prim-mte.h"  // mi_memtag_is_enabled, MI_MEMTAG_MODE_*
 #include "mimalloc/prim/prim-tls.h"
 #include "mimalloc/alloc/page.h"
 #include "mimalloc/util/options.h"
@@ -24,8 +25,9 @@ int mi_version(void) {
 // --------------------------------------------------------
 // Options
 // These can be accessed by multiple threads and may be
-// concurrently initialized, but an initializing data race
-// is ok since they resolve to the same value.
+// concurrently initialized or set. The value is relaxed atomic,
+// and the init state is release/acquire so a reader that sees
+// an initialized state also sees the initialized value.
 // --------------------------------------------------------
 
 
@@ -124,7 +126,7 @@ int mi_version(void) {
 static const mi_option_desc_t mi_option_descs[_mi_option_last] =
 {
   // stable options
-#if MI_DEBUG || defined(MI_SHOW_ERRORS)
+#if MI_DEBUG || MI_SHOW_ERRORS
   { 1, MI_OPTION(show_errors) },
 #else
   { 0, MI_OPTION(show_errors) },
@@ -173,7 +175,7 @@ static const mi_option_desc_t mi_option_descs[_mi_option_last] =
   { 0, MI_OPTION(page_commit_on_demand) },    // commit pages on-demand (2 disables this only on overcommit systems (like Linux))
   { MI_DEFAULT_PAGE_MAX_RECLAIM, MI_OPTION(page_max_reclaim) },         // don't reclaim (small) pages of the same originating theap if we already own N pages in that size class
   { MI_DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM, MI_OPTION(page_cross_thread_max_reclaim) }, // don't reclaim (small) pages across threads if we already own N pages in that size class
-  { MI_DEFAULT_ALLOW_THP, MI_OPTION(allow_thp) },                // allow transparent huge pages? (=1) (on Android =0 by default). Set to 0 to disable THP for the process.
+  { MI_DEFAULT_ALLOW_THP, MI_OPTION(allow_thp) },                // transparent huge pages: 0 disable for the process, 1 allow, 2 allow and avoid splitting on purge.
   { 0, MI_OPTION_LEGACY(arena_purge_min_size, minimal_purge_size) },       // set minimal purge size (in KiB) (=0). Using 0 resolves to either 64 (or 2048 if THP is enabled).
   { MI_DEFAULT_ARENA_MAX_OBJECT_SIZE, MI_OPTION(arena_max_object_size) },    // set maximal object size that can be allocated in an arena (in KiB) (=2GiB on 64-bit).
   { 0, MI_OPTION(arena_is_numa_local) },      // associate local numa node with an initial arena allocation
@@ -197,12 +199,25 @@ static const mi_option_desc_t* mi_option_desc(mi_option_t option) {
   return desc;
 }
 
+static inline long mi_option_state_value(mi_option_state_t* state) {
+  return (long)mi_atomic_loads_relaxed(&state->value);
+}
+
+static inline mi_option_init_t mi_option_state_init(mi_option_state_t* state) {
+  return (mi_option_init_t)mi_atomic_load_acquire(&state->init);
+}
+
+// Set the value and then the init state (so readers that see the init state also see the value).
+static inline void mi_option_state_set(mi_option_state_t* state, long value, mi_option_init_t init) {
+  mi_atomic_storess_relaxed(&state->value, (mi_ssize_t)value);
+  mi_atomic_store_release(&state->init, (size_t)init);
+}
+
 // Get the option state with the value set (to the default if not yet set) (but not reading from the environment)
 static mi_option_state_t* mi_option_state(mi_option_t option) {
   mi_option_state_t* state = &_mi_process.options[option];
-  if mi_unlikely(state->init == MI_OPTION_UNINIT) {
-    state->value = mi_option_desc(option)->default_value;
-    state->init = MI_OPTION_PENDING;
+  if mi_unlikely(mi_option_state_init(state) == MI_OPTION_UNINIT) {
+    mi_option_state_set(state, mi_option_desc(option)->default_value, MI_OPTION_PENDING);
   }
   return state;
 }
@@ -321,7 +336,7 @@ mi_decl_export void mi_options_print(void) mi_attr_noexcept {
 
 long _mi_option_get_fast(mi_option_t option) {
   mi_assert(option >= 0 && option < _mi_option_last);
-  return mi_option_state(option)->value;
+  return mi_option_state_value(mi_option_state(option));
 }
 
 
@@ -329,11 +344,11 @@ mi_decl_nodiscard long mi_option_get(mi_option_t option) {
   mi_assert(option >= 0 && option < _mi_option_last);
   if (option < 0 || option >= _mi_option_last) return 0;
   mi_option_state_t* state = &_mi_process.options[option];
-  if mi_unlikely(state->init < MI_OPTION_DEFAULTED) {  // uninit or pending
+  if mi_unlikely(mi_option_state_init(state) < MI_OPTION_DEFAULTED) {  // uninit or pending
     state = mi_option_state(option);
     mi_option_init(option, state);
   }
-  return state->value;
+  return mi_option_state_value(state);
 }
 
 mi_decl_nodiscard long mi_option_get_clamp(mi_option_t option, long min, long max) {
@@ -356,13 +371,12 @@ void mi_option_set(mi_option_t option, long value) {
   mi_assert(option >= 0 && option < _mi_option_last);
   if (option < 0 || option >= _mi_option_last) return;
   mi_option_state_t* const state = &_mi_process.options[option];
-  state->value = value;
-  state->init = MI_OPTION_INITIALIZED;
+  mi_option_state_set(state, value, MI_OPTION_INITIALIZED);
   // ensure min/max range; be careful to not recurse.
-  if (option == mi_option_guarded_min && mi_option_state(mi_option_guarded_max)->value < value) {
+  if (option == mi_option_guarded_min && mi_option_state_value(mi_option_state(mi_option_guarded_max)) < value) {
     mi_option_set(mi_option_guarded_max, value);
   }
-  else if (option == mi_option_guarded_max && mi_option_state(mi_option_guarded_min)->value > value) {
+  else if (option == mi_option_guarded_max && mi_option_state_value(mi_option_state(mi_option_guarded_min)) > value) {
     mi_option_set(mi_option_guarded_min, value);
   }
 }
@@ -371,8 +385,8 @@ void mi_option_set_default(mi_option_t option, long value) {
   mi_assert(option >= 0 && option < _mi_option_last);
   if (option < 0 || option >= _mi_option_last) return;
   mi_option_state_t* const state = mi_option_state(option);
-  if (state->init != MI_OPTION_INITIALIZED) {
-    state->value = value;
+  if (mi_option_state_init(state) != MI_OPTION_INITIALIZED) {
+    mi_atomic_storess_relaxed(&state->value, (mi_ssize_t)value);
   }
 }
 
@@ -459,21 +473,18 @@ static void mi_cdecl mi_out_buf_stderr(const char* msg, void* arg) {
 // Default output handler
 // --------------------------------------------------------
 
-// The program should only install a single output handler from a single thread
-// since otherwise the argument and output function may not match.
 // The output function and argument are stored in the sealed process data (see `heap/process.h`).
 static mi_output_fun* mi_out_get_default(void** parg) {
-  mi_process_sealed_t* const sealed = mi_process_get_sealed();
-  mi_output_fun* const out = (mi_output_fun*)mi_atomic_load_ptr_acquire(void,&sealed->out_default);
-  if (parg != NULL) { *parg = mi_atomic_load_ptr_acquire(void,&sealed->out_arg); }
+  const mi_process_sealed_t* const sealed = mi_process_get_sealed();
+  void* arg;
+  mi_output_fun* const out = (mi_output_fun*)_mi_process_get_callback(&sealed->out_default, &sealed->out_arg, &arg);
+  if (parg != NULL) { *parg = arg; }
   return (out == NULL ? &mi_out_buf : out);
 }
 
 void mi_register_output(mi_output_fun* out, void* arg) mi_attr_noexcept {
-  mi_process_sealed_t* const sealed = _mi_process_unseal();
-  mi_atomic_store_ptr_release(void,&sealed->out_default, (void*)(out == NULL ? &mi_out_stderr : out)); // stop using the delayed output buffer
-  mi_atomic_store_ptr_release(void,&sealed->out_arg, arg);
-  _mi_process_seal();
+  const mi_process_sealed_t* const sealed = mi_process_get_sealed();
+  _mi_process_set_callback(&sealed->out_default, &sealed->out_arg, (void*)(out == NULL ? &mi_out_stderr : out), arg); // stop using the delayed output buffer
   if (out!=NULL) { mi_out_buf_flush(out,true,arg); }        // output all the delayed output now
 }
 
@@ -481,10 +492,8 @@ void mi_register_output(mi_output_fun* out, void* arg) mi_attr_noexcept {
 static void mi_add_stderr_output(void) {
   mi_assert_internal(mi_process_get_sealed()->out_default == NULL);
   mi_out_buf_flush(&mi_out_stderr, false, NULL); // flush current contents to stderr
-  mi_process_sealed_t* const sealed = _mi_process_unseal();
-  mi_atomic_store_ptr_release(void,&sealed->out_default,(void*)&mi_out_buf_stderr);  // and add stderr to the delayed output
-  mi_atomic_store_ptr_release(void,&sealed->out_arg,NULL);
-  _mi_process_seal();
+  const mi_process_sealed_t* const sealed = mi_process_get_sealed();
+  _mi_process_set_callback(&sealed->out_default, &sealed->out_arg, (void*)&mi_out_buf_stderr, NULL);  // and add stderr to the delayed output
 }
 
 // --------------------------------------------------------
@@ -499,14 +508,14 @@ static mi_decl_noinline void mi_recurse_exit_prim(void) {
 }
 
 static bool mi_recurse_enter(void) {
-  #if defined(__APPLE__) || defined(__ANDROID__) || defined(MI_TLS_RECURSE_GUARD)
+  #if defined(__APPLE__) || defined(__ANDROID__) || MI_TLS_RECURSE_GUARD
   if (_mi_preloading()) return false;
   #endif
   return mi_recurse_enter_prim();
 }
 
 static void mi_recurse_exit(void) {
-  #if defined(__APPLE__) || defined(__ANDROID__) || defined(MI_TLS_RECURSE_GUARD)
+  #if defined(__APPLE__) || defined(__ANDROID__) || MI_TLS_RECURSE_GUARD
   if (_mi_preloading()) return;
   #endif
   mi_recurse_exit_prim();
@@ -628,7 +637,7 @@ static void mi_error_default(int err) {
       abort();
     }
   #endif
-  #if defined(MI_XMALLOC)
+  #if MI_XMALLOC
     if (err==ENOMEM || err==EOVERFLOW || err==EINVAL) { // abort on memory allocation fails in xmalloc mode
       abort();
     }
@@ -637,10 +646,8 @@ static void mi_error_default(int err) {
 }
 
 void mi_register_error(mi_error_fun* fun, void* arg) {
-  mi_process_sealed_t* const sealed = _mi_process_unseal();
-  mi_atomic_store_ptr_release(void,&sealed->error_arg, arg);
-  mi_atomic_store_ptr_release(void,&sealed->error_handler, (void*)fun);  // can be NULL
-  _mi_process_seal();
+  const mi_process_sealed_t* const sealed = mi_process_get_sealed();
+  _mi_process_set_callback(&sealed->error_handler, &sealed->error_arg, (void*)fun, arg);  // can be NULL
 }
 
 static void mi_error_message_va(int err, const char* prefix, const char* fmt, va_list args) {
@@ -653,10 +660,11 @@ static void mi_error_message_va(int err, const char* prefix, const char* fmt, va
     mi_show_error_message(fmt, args);
   }
   // and call the error handler which may abort (or return normally, potentially setting errno)
-  mi_process_sealed_t* const sealed = mi_process_get_sealed();
-  mi_error_fun* const handler = (mi_error_fun*)mi_atomic_load_ptr_acquire(void,&sealed->error_handler);
+  const mi_process_sealed_t* const sealed = mi_process_get_sealed();
+  void* arg;
+  mi_error_fun* const handler = (mi_error_fun*)_mi_process_get_callback(&sealed->error_handler, &sealed->error_arg, &arg);
   if (handler != NULL) {
-    handler(err, mi_atomic_load_ptr_acquire(void,&sealed->error_arg));
+    handler(err, arg);
   }
   else {
     mi_error_default(err);
@@ -815,7 +823,7 @@ static void mi_option_env_apply(mi_option_t option, mi_option_state_t* state, mi
     mi_option_set(option, env->value);
   }
   else if (env->err != EAGAIN) {
-    state->init = MI_OPTION_DEFAULTED;  // not found or invalid: use the default value
+    mi_atomic_store_release(&state->init, (size_t)MI_OPTION_DEFAULTED);  // not found or invalid: use the default value
   }
   // on EAGAIN, keep pending to try again (can happen during preloading if getenv is not available)
 }
@@ -833,10 +841,10 @@ static void mi_option_env_warn(mi_option_t option, const mi_option_env_t* env) {
     // if the 'mimalloc_verbose' env var has a bogus value we'd never know
     // (since the value defaults to 'off') so in that case briefly enable verbose
     mi_option_state_t* const state = &_mi_process.options[option];
-    const bool force_verbose = (option == mi_option_verbose && state->value == 0);
-    if (force_verbose) { state->value = 1; }
+    const bool force_verbose = (option == mi_option_verbose && mi_option_state_value(state) == 0);
+    if (force_verbose) { mi_atomic_storess_relaxed(&state->value, 1); }
     _mi_warning_message("environment option mimalloc_%s %s.\n", desc->name, (env->err == E2BIG ? "has a value that is too long" : "has an invalid value"));
-    if (force_verbose) { state->value = 0; }
+    if (force_verbose) { mi_atomic_storess_relaxed(&state->value, 0); }
   }
 }
 
@@ -960,7 +968,7 @@ static bool mi_options_init_from_environ(void) {
   for (size_t i = 0; i < _mi_option_last; i++) {
     const mi_option_t option = (mi_option_t)i;
     mi_option_state_t* const state = mi_option_state(option);
-    if (state->init == MI_OPTION_PENDING) {
+    if (mi_option_state_init(state) == MI_OPTION_PENDING) {
       mi_option_env_apply(option, state, &scan.options[i]);
     }
     else {

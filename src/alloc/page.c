@@ -8,6 +8,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc.h"
 #include "mimalloc/types.h"
 #include "mimalloc/prim/prim-tls.h"
+#include "mimalloc/prim/prim-mte.h"  // mi_memtag_load, mi_memtag_blocks_init, mi_ptr_memtag
 #include "mimalloc/util/random.h"
 #include "mimalloc/util/stats.h"
 #include "mimalloc/arena/arena-page.h"
@@ -654,6 +655,23 @@ void _mi_page_to_full(mi_page_t* page, mi_page_queue_t* pq) {
 }
 
 
+// Before an empty page is freed, check that its free lists hold exactly `capacity` blocks. A double free
+// lowers the used count, so a page could otherwise be freed (and reused) while one of its blocks is still in use.
+// (a cycle makes the lists too long, and a block that was allocated again has a cleared link which fails to decode)
+void _mi_page_check_free_lists(const mi_page_t* page) {
+  #if MI_SECURE>=2
+  const size_t capacity = page->capacity;
+  size_t count = 0;
+  for (const mi_block_t* b = page->free; b != NULL && count <= capacity; b = mi_block_next(page, b)) { count++; }
+  for (const mi_block_t* b = page->local_free; b != NULL && count <= capacity; b = mi_block_next(page, b)) { count++; }
+  if mi_unlikely(count != capacity) {
+    _mi_error_message(EFAULT, "corrupted free list in an empty page with block size %zu (possibly due to a double free)\n", mi_page_block_size(page));
+  }
+  #else
+  MI_UNUSED(page);
+  #endif
+}
+
 // Physically release an empty page after its grace period has finished.
 static void mi_page_free_direct(mi_page_t* page, mi_page_queue_t* pq) {
   mi_assert_internal(page != NULL);
@@ -666,6 +684,7 @@ static void mi_page_free_direct(mi_page_t* page, mi_page_queue_t* pq) {
   // remove from the page list
   // (no need to do _mi_theap_delayed_free first as all blocks are already free)
   mi_page_queue_remove(pq, page);
+  _mi_page_check_free_lists(page);
 
   // and free it
   mi_theap_t* theap = mi_page_theap(page); mi_assert_internal(theap!=NULL);
@@ -753,24 +772,26 @@ void _mi_page_retire(mi_page_t* page) mi_attr_noexcept {
 
 // Collect pages in the full or huge queue that had blocks freed by other threads.
 // Visits at most MI_FULL_COLLECT_MAX_PAGES pages (unless forced) and rotates the queue so the next call continues after them.
-// With N live pages in the queue, a page freed by another thread is thus revisited after about N/MI_FULL_COLLECT_MAX_PAGES calls.
+// Each freed or revived page extends the budget by MI_FULL_COLLECT_MAX_PAGES so we keep scanning while cross-thread
+// frees revive pages (but visit each page at most once per call). Full pages are only revived once they are no longer
+// mostly used, which avoids churning pages with just a few free blocks between the queues.
 // note: normally full and huge pages get immediately abandoned and these queues stay (almost) empty;
 // this is used if abandoning is disabled for the theap, or for QSBR-protected huge pages.
 static void mi_theap_collect_special_pages(mi_page_queue_t* pq, bool force) {
   mi_assert_internal(mi_page_queue_is_special(pq));
   mi_page_t* page = pq->first;
-  for (size_t count = 0; page != NULL && (force || count < MI_FULL_COLLECT_MAX_PAGES); count++) {
+  size_t budget = MI_FULL_COLLECT_MAX_PAGES;
+  for (size_t count = 0; page != NULL && (force || count < budget); count++) {
     mi_page_t* next = page->next;         // get next in case we free the page
     _mi_page_free_collect(page, false);   // register concurrent free's
-    // no longer full?
-    if (!mi_page_is_full(page)) {
-      if (mi_page_all_free(page)) {
-        _mi_page_free(page, pq);
-      }
-      else {
-        mi_assert_internal(mi_page_queue_is_full(pq));  // huge pages contain a single block
-        _mi_page_unfull(page);
-      }
+    if (mi_page_all_free(page)) {
+      budget += MI_FULL_COLLECT_MAX_PAGES;
+      _mi_page_free(page, pq);
+    }
+    else if (!mi_page_is_mostly_used(page)) {
+      mi_assert_internal(mi_page_queue_is_full(pq));  // huge pages contain a single block
+      budget += MI_FULL_COLLECT_MAX_PAGES;
+      _mi_page_unfull(page);
     }
     page = next;
   }
@@ -935,7 +956,8 @@ static mi_decl_noinline void mi_page_free_list_extend( mi_page_t* const page, co
 
 #define MI_MAX_EXTEND_SIZE    (8*1024)      // heuristic, one or two OS pages seems to work well.
 #if MI_SECURE_SHUFFLE_FREELIST
-#define MI_MIN_EXTEND(bsize)  ((bsize) <= MI_SMALL_MAX_OBJ_SIZE ? 32 : 8)  // extend at least by this many (for free list randomization)
+// extend at least by this many (for free list randomization): 32 blocks, but at most `2*MI_MAX_EXTEND_SIZE` bytes (and at least 4 blocks)
+#define MI_MIN_EXTEND(bsize)  ((bsize) <= (2*MI_MAX_EXTEND_SIZE)/32 ? 32 : ((bsize) >= (2*MI_MAX_EXTEND_SIZE)/4 ? 4 : (2*MI_MAX_EXTEND_SIZE)/(bsize)))
 #else
 #define MI_MIN_EXTEND(bsize)  (1)
 #endif

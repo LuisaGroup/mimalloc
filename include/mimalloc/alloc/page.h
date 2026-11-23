@@ -9,6 +9,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_ALLOC_PAGE_H
 
 #include "../types.h"
+#include "../prim/prim-mte.h"  // mi_ptr_memtag_meta, mi_memtag_exclude_base, MI_ZERO_ON_FREE_MAX
 #include "../prim/os.h"
 #include "../heap/heap.h"
 #include "../heap/page-map.h"
@@ -24,6 +25,7 @@ void          _mi_page_unfull(mi_page_t* page);
 bool          _mi_page_free(mi_page_t* page, mi_page_queue_t* pq);     // false if page release is delayed
 void          _mi_page_abandon(mi_page_t* page, mi_page_queue_t* pq, bool owner_done);  // abandon the page, to be picked up by another thread...
 void          _mi_deferred_free(mi_theap_t* theap, bool force);
+void          _mi_page_check_free_lists(const mi_page_t* page);   // check an empty page before it is freed (at `MI_SECURE>=2`)
 bool          _mi_page_free_collect(mi_page_t* page, bool force);  // returns `true` if cross-thread free'd blocks were collected
 mi_block_t*   _mi_page_free_collect_partly(mi_page_t* page, mi_block_t* head);
 mi_decl_nodiscard bool _mi_page_init(mi_theap_t* theap, mi_page_t* page);
@@ -41,6 +43,7 @@ bool          _mi_page_queue_is_valid(mi_theap_t* theap, const mi_page_queue_t* 
 size_t        _mi_page_stats_bin(const mi_page_t* page); // for stats
 size_t        _mi_bin_size(size_t bin);                  // for stats
 size_t        _mi_bin(size_t size);                      // for stats
+size_t        _mi_block_size_of(size_t size);            // block size (including padding) for an allocation of `size` bytes
 
 
 static inline mi_page_queue_t* mi_page_queue(const mi_theap_t* theap, size_t size) {
@@ -816,7 +819,7 @@ static inline mi_encoded_t mi_block_encode(const mi_page_t* page, const mi_block
 
 static inline mi_encoded_t mi_block_link(const mi_block_t* block) {
   mi_track_mem_defined(block,sizeof(mi_block_t));
-  const mi_encoded_t x = block->next;
+  const mi_encoded_t x = mi_atomic_load_relaxed(&block->next);
   mi_track_mem_noaccess(block,sizeof(mi_block_t));
   return x;
 }
@@ -833,7 +836,7 @@ static inline mi_block_t* mi_block_next(const mi_page_t* page, const mi_block_t*
 
 static inline void mi_block_set_next(const mi_page_t* page, mi_block_t* block, const mi_block_t* next) {
   mi_track_mem_undefined(block,sizeof(mi_block_t));
-  block->next = mi_block_encode(page, block, next);
+  mi_atomic_store_relaxed(&block->next, mi_block_encode(page, block, next));
   mi_track_mem_noaccess(block,sizeof(mi_block_t));
 }
 

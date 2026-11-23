@@ -15,9 +15,9 @@ is a general purpose allocator with excellent [performance](#performance) charac
 Initially developed by Daan Leijen for the runtime systems of the
 [Koka](https://koka-lang.github.io) and [Lean](https://github.com/leanprover/lean) languages.
 
-Latest release   : `v3.6.1`  (2026-10-30) recommended.\
-Latest v2 release: `v2.5.2`  (2026-09-12) stable, legacy.\
-Latest v1 release: `v1.15.2` (2026-09-12) legacy.
+Latest release   : `v3.7.0`  (2026-11-16) recommended -- now with [MTE](#memory-tagging-mte) support.\
+Latest v2 release: `v2.5.3`  (2026-11-16) stable, legacy.\
+Latest v1 release: `v1.15.3` (2026-11-16) legacy.
 
 mimalloc is a drop-in replacement for `malloc` and can be used in other programs
 without code changes, for example, on dynamically linked ELF-based systems (Linux, BSD, etc.) you can use it as:
@@ -90,6 +90,14 @@ New development is mostly on v3, while v1 and v2 are maintained with security an
 
 ### Releases
 
+* 2026-11-16, `v3.7.0`, `v2.5.3`, `v1.15.3`:
+  (v3) Initial memory tagging support (on an M5 for example), see [MTE](#memory-tagging-mte) and [PAC](#pointer-authentication-pac).
+  Generally improved [security](#security) with sealed data after initialization and secure environments.
+  More CPython integration fixes (python/cpython#158718), fixed profile sample data,
+  Some performance improvements, fix arm64ec cross-compilation (#1492), better backtrace support (#1489),
+  waste less memory with realloc (on Rust, #1488), fix arm32 detection (#1487), make error
+  codes aligned with POSIX, fix lost arena purges, improve fork support on macOS,
+  improved documentation.
 * 2026-10-30, `v3.6.1`: (v3) Many small fixes for CPython integration (thank you @DinoV),
   Emscripten fixes (#1455, thank you @kleisauke) and reduced memory usage on WASI and Emscripten,
   C23 free_sized(_aligned) overrides (#1470), improved fork support (#1456),
@@ -99,7 +107,7 @@ New development is mostly on v3, while v1 and v2 are maintained with security an
   Experimental support for CHERI platforms. Improved Rust bindings (thank you @OscarTHZhang and @Techcable).
   Add `-DMI_SECURE=MINIMAL` as improved [security](#secure-mode) with minimal (~1%) performance impact which
   puts guard pages around all mimalloc meta-data (but does not encode free lists).
-  Move all static variables into a [`mi_process_t`](include/mimalloc/heap/proces.h) struct (that is guarded).
+  Move all static variables into a [`mi_process_t`](include/mimalloc/heap/process.h) struct (that is guarded).
 * 2026-10-23, `v3.6.0`: (v3) add initial [profiling](#profiling) hooks and default profiler, "always on"
   detailed statistics per size-bin, and always-on profiling. Initial rust bindings. Better support
   for large OS page sizes, support a quiescent state based reclamation interfacec (for CPython),
@@ -226,7 +234,7 @@ Finally, you can build a _secure_ version that uses guard pages, encrypted free 
 ```
 
 This will name the shared library as `libmimalloc-secure.so`.
-Use `cmake ../.. -LH` to see all the available build options.
+Use `ccmake ../..` or `cmake ../.. -LH` to see all the available build options.
 
 The examples use the default compiler. If you like to use another, use:
 
@@ -589,12 +597,12 @@ With `MINIMAL` only security mitigations are added that have minimal impact on p
   corrupted through a heap block buffer overflow).
 - The start address of OS allocated memory is randomized
   (if possible), and mimalloc aborts on corrupted meta data detection.
-- Large blocks (> 512 KiB) are followed by a guard page.
+- Larger blocks (> 80 KiB) are followed by a guard page.
 - Does not allocate or reserve large OS pages as pinned memory cannot hold a guard page.
 - Enables `MI_SECURE_ENV=ON`
 
 With `CHECKED` (the default with `-DMI_MTE` and `-DMI_PAC`), the performance and memory impact
-is still relatively small (usually less than 10%, but can be 2x slower):
+is still relatively small (usually less than 10%, but can be 2x slower on synthetic benchmarks):
 
 - All free list pointers are
   [encoded](include/mimalloc/alloc/page.h#L582)
@@ -604,21 +612,23 @@ is still relatively small (usually less than 10%, but can be 2x slower):
   are ignored. Interior pointers are adjusted to the start of their block.
 - The free lists are initialized in a random order and allocation randomly chooses between extension and reuse within a page to
   mitigate against attacks that rely on a predictable allocation order.
+- Double frees are always detected: either immediately when a block is freed twice in a row, or otherwise on allocation
+  or when the page is freed. Heap block overflows that overflow into a free block are also detected with the same mechanism.
 - Reuse of freed blocks is delayed (until 1/8th of a page is free) and a random number of the most recently
-  freed blocks is held back, making it harder to reclaim a just-freed block (to exploit use-after-free).
+  freed blocks is held back, making it harder to reclaim a just-freed block (to exploit a use-after-free).
 
 With `ON`, performance and memory usage is impacted a bit more (usually less than 25%, but can be 2 to 3x slower):
 
 - Padding (8 bytes) is added at the end of each heap block to detect heap block overflows (detected once the block is freed),
-and double free's.
-- Some use-after-free accesses are detected (if these modify the first word in the block).
+  and also to immediately detect double frees.
 - On free, the first 1KiB of a block is zero'd.
 - Free lists are randomized more to make allocation order less predictable.
+- Purged pages are protected and fault on an access.
 - The mimalloc library is build as `mimalloc-secure`.
 
 The `FULL` mode also adds:
 
-- If using `-DMI_SECURE=FULL` there will also be guard pages at the end of each (64KiB) mimalloc page (thus interleaving
+- There are guard pages at the end of each (64KiB) mimalloc page (thus interleaving
   valid block data with inaccessible gaps). This setting is not recommended in general as it is more expensive (and uses
   more memory), and can also lead to reaching the maximum VMA limit on Linux systems if the heap gets too large.
 - Byte-precise heap block overflow check (once the block is freed).
@@ -632,7 +642,7 @@ On recent arm64 hardware with the memory tagging extensions ([MTE]), _mimalloc_ 
 to give every heap block a randomized memory tag that can only be accessed with a matching pointer that has the same
 tag. Adjacent blocks (almost) always get different tags (and linear block overflows fault), and blocks are retagged when freed
 (so (most) double-free and use-after-free accesses fault). Each block tag is chosen from 15 possible tags (excluding the tags of
-its neighbours). All blocks up to 512KiB are tagged, but larger blocks get a guard page
+its neighbours). All blocks up to 80KiB are tagged, and larger blocks get a guard page
 at the end so overflows still fault (this is done as tagging memory is linear in the size of the block).
 
 It depends on the hardware and workload, but on an M5 an MTE build is usually within about 20% of a release
@@ -640,8 +650,8 @@ build (but can be 2 to 3x slower).
 Building with `-DMI_MTE=ON` also sets pointer authentication ([PAC](#pointer-authentication-pac)) (`-DMI_PAC=ON`),
 `-DMI_SECURE=CHECKED`, and `MI_SECURE_ENV=ON` by default.
 
-__These combined options provide strong mitigation against common heap exploitation techniques__.\
-As it is hardware assisted, this is stronger than `-DMI_SECURE=ON`.
+_These combined options provide strong mitigation against common heap exploitation techniques_.\
+As it is hardware assisted, this is stronger than `-DMI_SECURE=ON` (but still probabilistic).
 
 When building with `-DMI_MTE=ON`, _mimalloc_ requires that the CPU and OS support MTE at runtime and
 otherwise aborts at initialization.
