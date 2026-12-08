@@ -29,6 +29,10 @@ fn expect_pinned_arena(arena: Option<Arena>) -> Option<Arena> {
     // Match the C defaults and explicit overrides, not just the Cargo `secure` feature.
     let default_secure = if cfg!(feature = "secure") {
         4
+    } else if cfg!(feature = "secure_checked") {
+        2
+    } else if cfg!(feature = "secure_basic") {
+        1
     } else if build_define("MI_MTE", 2 * usize::from(cfg!(feature = "mte"))) != 0
         || build_define("MI_PAC", 2 * usize::from(cfg!(feature = "pac"))) != 0
     {
@@ -102,15 +106,11 @@ fn reserve_from_os_arena() {
     let heap = Heap::new_in_arena(arena);
     check_heap_uses_arena(&heap, arena);
 
-    // alignments above the arena slice size (64 KiB, or up to 256 KiB in secure builds) are allocated
-    // from the OS, which an arena heap never does
-    let layout = Layout::from_size_align(64, 64 << 10).unwrap();
+    // the heap honors the layout alignment and allocates in the arena
+    let layout = Layout::from_size_align(64, 4096).unwrap();
     let p = heap.alloc(layout);
-    assert!(!p.is_null() && p as usize % (64 << 10) == 0 && arena.contains(p));
+    assert!(!p.is_null() && p as usize % 4096 == 0 && arena.contains(p));
     unsafe { heap.dealloc(p, layout) };
-    assert!(heap
-        .alloc(Layout::from_size_align(64, 1 << 20).unwrap())
-        .is_null());
 
     // other heaps never allocate in an exclusive arena
     let layout = Layout::new::<u64>();

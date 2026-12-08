@@ -26,7 +26,6 @@ typedef struct mi_os_mem_config_s {
   size_t  page_size;              // default to 4KiB
   size_t  large_page_size;        // 0 if not supported, usually 2MiB
   size_t  alloc_granularity;      // smallest allocation size (usually 4KiB, on Windows 64KiB)
-  size_t  physical_memory_in_kib; // physical memory size in KiB
   size_t  virtual_address_bits;   // usually 48 or 56 bits on 64-bit systems. (used to determine secure randomization)
   size_t  memtag_mode;            // OS specific memory tag check mode (only used in the `prim` layer, see `unix/prim.c`)
   size_t  memtag_line_size;       // cache line size tagged at once by the CPU (`dc gva`); set in `_mi_os_init`
@@ -64,19 +63,17 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero);
 
 // Decommit memory. Returns error code or 0 on success. The `needs_recommit` result is true
 // if the memory would need to be re-committed. For example, on Windows this is always true,
-// but on Linux we could use MADV_DONTNEED to decommit which does not need a recommit.
-// pre: needs_recommit != NULL
-int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
+// but on Linux we could use MADV_DONTNEED to decommit which does not need a recommit
+// (while on macOS we use MADV_FREE_REUSABLE which needs MADV_FREE_REUSE on recommit).
+// The `is_zero` result is true if the memory is guaranteed to read as zero afterwards (after a recommit
+// if `needs_recommit`), for example on Windows, or with MADV_DONTNEED on Linux.
+// pre: needs_recommit != NULL && is_zero != NULL
+int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit, bool* is_zero);
 
 // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
 // If `eager`, the memory should be released immediately (e.g. `MADV_DONTNEED` instead of `MADV_FREE`).
 // Returns error code or 0 on success.
 int _mi_prim_reset(void* addr, size_t size, bool eager);
-
-// Reuse memory. This is called for memory that is already committed but
-// may have been reset (`_mi_prim_reset`) or decommitted (`_mi_prim_decommit`) where `needs_recommit` was false.
-// Returns error code or 0 on success. On most platforms this is a no-op.
-int _mi_prim_reuse(void* addr, size_t size);
 
 // Set a guard on a range making it inaccessible (`set_guard`), or remove it. Returns error code or 0 on success.
 // The guard should not change the accounted commit state `is_committed` of the range:
@@ -84,6 +81,13 @@ int _mi_prim_reuse(void* addr, size_t size);
 // - otherwise (the range may be partly committed), a set makes it inaccessible (e.g. by decommitting on Windows)
 //   and a remove is a no-op (it stays inaccessible until `_mi_prim_commit`).
 int _mi_prim_guard(void* addr, size_t size, bool set_guard, bool is_committed);
+
+// Set a lightweight guard mark on a range (`set_mark`) making it inaccessible and discarding its contents, or remove it.
+// Removing does not restore memory protection. Only used if `MI_OS_HAS_GUARD_MARKS`. Returns error code or 0 on success.
+int _mi_prim_guard_mark(void* addr, size_t size, bool set_mark);
+
+// Verify that guard marks are effective (on the given range). Returns error code or 0 on success.
+int _mi_prim_guard_mark_verify(void* addr, size_t size);
 
 // Memory access protection
 typedef enum mi_protect_e {
@@ -163,7 +167,7 @@ void _mi_prim_thread_done_auto_done(void);
 
 // Called when the default theap for a thread changes; the (opaque) `theap` value is passed
 // to `_mi_thread_done` at thread termination (and is signed with `MI_PAC`).
-void _mi_prim_thread_associate_default_theap(mi_theap_t* theap);
+void _mi_prim_thread_associate_default_theap(mi_ptr_signed(mi_theap_t) theap);
 
 // Called once on each thread initialization (before the first allocation in that thread)
 void _mi_prim_thread_init(void);

@@ -47,6 +47,8 @@ terms of the MIT license. A copy of the license can be found in the file
 // A large memory arena where pages are allocated in.
 typedef struct mi_arena_s mi_arena_t;     // defined below
 
+typedef struct mi_singleton_align_s mi_singleton_align_t;  // defined in alloc/alloc.h
+
 
 // ------------------------------------------------------
 // Heaps contain allocated blocks. Heaps are self-contained
@@ -78,14 +80,12 @@ typedef enum mi_memkind_e {
   MI_MEM_EXTERNAL,  // not owned by mimalloc but provided externally (via `mi_manage_os_memory` for example)
   MI_MEM_STATIC,    // allocated in a static area and should not be freed (the initial main theap data for example (`heap/process.c`))
   MI_MEM_OS,        // allocated from the OS
-  MI_MEM_OS_HUGE,   // allocated as huge OS pages (usually 1GiB, pinned to physical memory)
-  MI_MEM_OS_REMAP,  // allocated in a remapable area (i.e. using `mremap`)
   MI_MEM_ARENA,     // allocated from an arena (the usual case) (`arena/arena-alloc.c`)
   MI_MEM_MALLOC     // allocated with mi_malloc
 } mi_memkind_t;
 
 static inline bool mi_memkind_is_os(mi_memkind_t memkind) {
-  return (memkind >= MI_MEM_OS && memkind <= MI_MEM_OS_REMAP);
+  return (memkind == MI_MEM_OS);
 }
 
 static inline bool mi_memkind_needs_no_free(mi_memkind_t memkind) {
@@ -115,7 +115,7 @@ typedef struct mi_memid_malloc_info {
 
 typedef struct mi_memid_s {
   union {
-    mi_memid_os_info_t     os;      // only used for MI_MEM_OS(_HUGE/_REMAP)
+    mi_memid_os_info_t     os;      // only used for MI_MEM_OS
     mi_memid_arena_info_t  arena;   // only used for MI_MEM_ARENA
     mi_memid_malloc_info_t malloc;  // only used for MI_MEM_MALLOC, MI_MEM_STATIC, and MI_MEM_EXTERNAL
   } mem;
@@ -124,11 +124,12 @@ typedef struct mi_memid_s {
   bool          initially_committed;// `true` if the memory was originally allocated as committed
   bool          initially_zero;     // `true` if the memory was originally zero initialized
   bool          is_memtag : 1;      // `true` if the memory supports memory tagging (MTE)
+  bool          is_os_huge : 1;     // `true` if this OS allocation must be freed as huge OS pages
   bool          guard_front : 1;    // `true` if a page has a guard page in front of its blocks (see `arena/arena-page-alloc.c:mi_theap_page_guards`)
   bool          guard_end : 1;      // `true` if a page has a guard page right after its blocks
 } mi_memid_t;
 
-#define MI_MEMID_INIT(kind)   {{{NULL,0,0}}, kind, true /* pinned */, true /* committed */, false /* zero */, false /* memtag */, false, false /* guard front and end */ }
+#define MI_MEMID_INIT(kind)   {{{NULL,0,0}}, kind, true /* pinned */, true /* committed */, false /* zero */, false /* memtag */, false /* os huge */, false, false /* guard front and end */ }
 #define MI_MEMID_STATIC       MI_MEMID_INIT(MI_MEM_STATIC)
 
 
@@ -187,17 +188,12 @@ typedef uintptr_t mi_thread_free_t;
 // is a separate field in `mi_page_t` but on 64-bit we use the upper 32-bits to store them.
 // We need the `alloc_count` and `last_used` to efficiently calculate allocation and free statistics even
 // in a release build; this way we can update the stats in the slow path (`_mi_page_update_stats`).
-typedef union mi_used_s {
-  size_t      used_alloc;         // used + alloc_count
-  // the following struct is unused but nice for debugging
-  struct {
-    uint16_t used_count;
-    uint16_t alloc_count;
-    #if MI_SIZE_SIZE >= 8
-    uint16_t last_used;
-    uint16_t last_alloc;
-    #endif
-  } le;  // little-endian layout
+typedef struct mi_used_s {
+  size_t      used_alloc;         // bits [0..15] used, [16..31] alloc_count, and on 64-bit: [32..47] last_used, [48..63] last_alloc (packed as 16-bit numbers)
+  #if MI_SIZE_SIZE < 8
+  uint16_t    last_used;          // for statistics; on 64-bit platforms this is stored in bits [32..47] of `used_alloc`
+  uint16_t    last_alloc;         // for statistics; on 64-bit platforms this is stored in bits [48..63] of `used_alloc`
+  #endif
 } mi_used_t;
 
 static inline size_t mi_xused_used_count(mi_used_t xused)    { return (xused.used_alloc & 0xFFFF); }
@@ -233,20 +229,16 @@ static inline mi_used_t mi_xused_used_reset(mi_used_t xused) { xused.used_alloc 
 // - the alignment must be at least the memory tag unit with MTE.
 
 typedef struct mi_decl_align(64) mi_page_s {
+  _Atomic(mi_thread_id_t)   xthread_id;        // thread this page belongs to. (= `theap->thread_id (or 0 or 4 if abandoned) | page_flags`)
+  uint8_t*                  page_start;        // const: start of the blocks (on CHERI, the capability from which all blocks are derived)
+  mi_block_t*               free;              // list of available free blocks (`malloc` allocates from this list)
+  mi_used_t                 xused;             // number of blocks in use (including blocks in `thread_free`) (and the allocated count for statistics)
+  mi_block_t*               local_free;        // list of deferred free blocks by this thread (migrates to `free`)
+  size_t                    block_size;        // const: size available in each block (always `>0`)
   #if (MI_PAGE_META_IS_ALIGNED)
   _Atomic(struct mi_page_s*) self;             // points to the actual page info (for pages that span multiple slices)
   #endif
-  _Atomic(mi_thread_id_t)   xthread_id;        // thread this page belongs to. (= `theap->thread_id (or 0 or 4 if abandoned) | page_flags`)
-  mi_block_t*               free;              // list of available free blocks (`malloc` allocates from this list)
-  mi_block_t*               local_free;        // list of deferred free blocks by this thread (migrates to `free`)
-  size_t                    block_size;        // const: size available in each block (always `>0`)
-  mi_used_t                 xused;             // number of blocks in use (including blocks in `thread_free`) (and the allocated count for statistics)
-  #if MI_SIZE_SIZE < 8
-  uint16_t                  xlast_used;        // for statistics; on 64-bit platforms it is in bits 32..47 of xused.
-  uint16_t                  xlast_alloc;       // for sampling; on 64-bit platforms it is in bits 48..63 of xused.
-  #endif
 
-  uint8_t*                  page_start;        // const: start of the blocks (on CHERI, the capability from which all blocks are derived)
   #if MI_FREE_IS_CHECKED
   _Atomic(size_t)           capacity_size;     // byte size of committed blocks (read by non-owning threads on free)
   #endif
@@ -256,7 +248,8 @@ typedef struct mi_decl_align(64) mi_page_s {
   uint8_t                   retire_expire;     // expiration count for retired blocks
   bool                      free_is_zero;      // `true` if the blocks in the free list are zero initialized
 
-  // next cache line
+  // next cache line (so concurrent frees by other threads do not interfere with the owner's fields above)
+  mi_decl_align(64)
   _Atomic(mi_thread_free_t) xthread_free;      // list of deferred free blocks freed by other threads (= `mi_block_t* | (1 if owned)`)
   mi_theap_t*               theap;             // the theap owning this page (may not be valid or NULL for abandoned pages)
   mi_heap_t*                heap;              // const: the heap owning this page
@@ -332,20 +325,62 @@ typedef struct mi_random_cxt_s {
 } mi_random_ctx_t;
 
 
-// In debug mode there is a padding structure at the end of the blocks to check for buffer overflows
+// In debug mode (secure mode >= 4) there is a padding structure at the end of the blocks to check for buffer overflows
 #if MI_PADDING
 typedef struct mi_padding_s {
   uint32_t canary; // encoded block value to check validity of the padding (in case of overflow)
   uint32_t delta;  // padding bytes before the block. (mi_full_usable_size(p) - delta == exact allocated bytes)
 } mi_padding_t;
-#define MI_PADDING_SIZE   (sizeof(mi_padding_t))
-#define MI_PADDING_WSIZE  ((MI_PADDING_SIZE + MI_SIZE_SIZE - 1) / MI_SIZE_SIZE)
+#define MI_PADDING_SIZE     (sizeof(mi_padding_t))
+#define MI_PADDING_WSIZE    ((MI_PADDING_SIZE + MI_SIZE_SIZE - 1) / MI_SIZE_SIZE)
 #else
-#define MI_PADDING_SIZE   0
-#define MI_PADDING_WSIZE  0
+#define MI_PADDING_SIZE     0
+#define MI_PADDING_WSIZE    0
 #endif
 
-#define MI_PAGES_DIRECT   (MI_SMALL_WSIZE_MAX + MI_PADDING_WSIZE + 1)
+// Entries in the direct page array in the theap structure
+#define MI_PAGES_DIRECT     (MI_SMALL_WSIZE_MAX + MI_PADDING_WSIZE + 1)
+
+// Delay cross-thread frees by batching them to reduce contention
+// (not with `MI_SECURE>=3` without padding as the free list double-free check cannot see blocks batched by other threads)
+#ifndef MI_FREE_BATCH
+#if MI_SECURE>=3 && !MI_PADDING
+#define MI_FREE_BATCH       0
+#else
+#define MI_FREE_BATCH       1     // batch cross-thread frees (set to 0 to disable)
+#endif
+#endif
+#ifndef MI_FREE_BATCH_COUNT       // number of batch entries (must be a power of 2)
+#if MI_SIZE_SIZE >= 8
+#define MI_FREE_BATCH_COUNT 64
+#else
+#define MI_FREE_BATCH_COUNT 16    // batched pages stay alive; pin fewer pages on 32-bit as the virtual address space is limited
+#endif
+#endif
+#define MI_FREE_BATCH_BYTES (256*MI_KiB)
+
+typedef struct mi_free_batch_entry_s {
+  mi_page_t*  page;
+  mi_block_t* head;
+  mi_block_t* tail;
+  size_t      count;
+} mi_free_batch_entry_t;
+
+typedef struct mi_free_batch_s {
+  size_t                batched_total;                       // bytes queued since the last full collection
+  bool                  enabled;
+  bool                  collecting;
+  mi_free_batch_entry_t entries[MI_FREE_BATCH_COUNT];
+} mi_free_batch_t;
+
+
+// The sampling state of a theap for the profiler at the corresponding slot of its heap `profilers`.
+typedef struct mi_theap_profiler_s {
+  mi_profiler_t*        profiler;                            // the profiler this state belongs to (the state is reset when the heap slot changes)
+  size_t                sample_rate;                         // sampling rate in requested bytes (or 0 if not sampling)
+  size_t                sample_countdown;                    // countdown in requested bytes
+  uintptr_t             reserved;                            // available for a builtin profiler (to avoid thread locals)
+} mi_theap_profiler_t;
 
 
 // A thread-local heap ("theap") owns a set of thread-local pages.
@@ -365,7 +400,7 @@ struct mi_theap_s {
   bool                  allow_page_reclaim;                  // `true` if this theap can reclaim abandoned pages
   bool                  allow_page_abandon;                  // `true` if this theap can abandon pages to reduce memory footprint
   bool                  is_detached;                         // `true` if `tld->thread_id == MI_THREAD_ID_DETACHED`
-  bool                  profile_never;                       // if `true`, this theap is never profiled (only the empty and meta theaps)
+  bool                  profile_never;                       // if `true`, this theap is never profiled (only the empty, meta, and detached theaps)
   bool                  guard_front;                         // `true` if fresh pages get a guard page in front of the blocks (in secure mode, for meta theaps)
   bool                  guard_end;                           // `true` if fresh pages get a guard page after the blocks (in secure mode, for meta theaps or always at level 5)
 
@@ -373,14 +408,12 @@ struct mi_theap_s {
   size_t                sample_countdown;                    // sample countdown in requested bytes (don't change the field order; see `internal.h:mi_theap_get_free_small_page`)
   size_t                sample_rate;                         // current sampling rate in requested bytes (or 0 to disable) (for profiling and guarded mode)
   uint64_t              sample_requested;                    // requested bytes beyond the sample countdown (when the countdown is adjusted in batches)
-  size_t                profile_sample_rate;                 // sampling rate in requested bytes for profiling
-  size_t                profile_sample_countdown;            // countdown in requested bytes for profiling
   size_t                guarded_sample_rate;                 // sampling rate in requested bytes for guarded objects
   size_t                guarded_sample_countdown;            // countdown in requested bytes for guarded objects
   size_t                guarded_size_min;                    // minimal size for guarded objects
   size_t                guarded_size_max;                    // maximal size for guarded objects
-  uintptr_t             profiler_reserved1;                  // two fields available for a profiler (to avoid thread locals)
-  uintptr_t             profiler_reserved2;
+  mi_theap_profiler_t   profilers[MI_PROFILERS_MAX];         // sampling state for each profiler slot of the heap
+  const struct mi_profile_alloc_info_s* profile_alloc_info;  // side channel for aligned allocation to track the correct profile size and alignment
 
   // stats
   unsigned long long    heartbeat;                           // monotonic heartbeat count
@@ -402,6 +435,7 @@ struct mi_theap_s {
   // page queues
   mi_page_queue_t       pages[MI_BIN_COUNT];                 // queue of pages for each size class (or "bin")
   mi_memid_t            memid;                               // provenance of the theap struct itself (meta or os)
+  mi_free_batch_t       free_batch;
   mi_stats_t            stats;                               // thread-local statistics
   #if MI_QSBR
   mi_page_t*            qsbr_delayed;
@@ -452,7 +486,7 @@ typedef struct mi_heap_s {
   mi_lock_t             theaps_lock;                    // protects the theaps list and serializes heap walks with thread-exit abandonment
   bool                  is_deleted;                     // set once the heap is deleted or destroyed: no new theaps can be attached (protected by `theaps_lock`)
 
-  _Atomic(mi_profiler_t*) profiler;
+  _Atomic(mi_profiler_t*) profilers[MI_PROFILERS_MAX];  // attached profilers (all slots are `mi_nosample_profiler` if profiling is disabled)
 
   _Atomic(size_t)       abandoned_count[MI_BIN_COUNT];  // total count of abandoned pages in this heap
   _Atomic(size_t)       os_page_count;                  // count of OS allocated pages that belong to this heap
@@ -498,13 +532,15 @@ struct mi_subproc_s {
 
   mi_theap_t*           theap_meta;                     // detached theap for allocating meta-data
   mi_lock_t             theap_meta_lock;                // all allocations in theap_meta need a lock
+  mi_theap_t*           theap_detached;                 // detached theap for user allocations without a live thread (created on demand)
+  mi_lock_t             theap_detached_lock;            // all allocations in theap_detached need a lock
 
   _Atomic(size_t)       thread_count;                   // current threads associated with this sub-process
   _Atomic(size_t)       thread_total_count;             // total created threads associated with this sub-process
   _Atomic(size_t)       heap_count;                     // current heaps in this sub-process (== |heaps|)
   _Atomic(size_t)       heap_total_count;               // total created heaps in this sub-process
 
-  _Atomic(mi_profiler_t*) profiler;
+  _Atomic(mi_profiler_t*) profilers[MI_PROFILERS_MAX];  // profilers attached to all (current and future) heaps
 
   mi_memid_t            memid;                          // provenance of this memory block (meta or static)
   mi_decl_align(8)                                      // needed on some 32-bit platforms
@@ -529,9 +565,12 @@ struct mi_tld_s {
   mi_subproc_t*         subproc;              // sub-process this thread belongs to.
   mi_theap_t*           theaps;               // list of theaps in this thread (so we can abandon all when the thread terminates)
   mi_lock_t             theaps_lock;          // lock as the theaps list is sometimes accessed from another thread (on `mi_heap_free`)
-  bool                  recurse;              // true if deferred was called; used to prevent infinite recursion.
+  mi_theap_t*           theap_default;        // owns the reference of the default theap (so it stays valid if another thread deletes its heap)
+  mi_theap_t*           theap_cached;         // owns the reference of the cached theap (as the platform may reset the TLS slot before thread done)
+  uint8_t               recurse;              // nesting depth of user callbacks (bounded by `MI_MAX_REENTRY`)
   bool                  in_profiler;          // true while in a profiler `on_alloc` callback; nested allocations are not sampled
   bool                  is_in_threadpool;     // true if this thread is part of a threadpool (and can run arbitrary tasks)
+  bool                  free_batch_disabled; // suppress lazy theap creation during initialization and shutdown
   mi_memid_t            memid;                // provenance of the tld memory itself (meta or OS)
 };
 
@@ -566,6 +605,12 @@ struct mi_arena_pages_s {
 };
 
 
+// Tracks how guard pages were set in a memory area (see `_mi_os_guard`).
+typedef struct mi_guard_state_s {
+  _Atomic(size_t)     used_mark;            // set if a guard used a lightweight mark (`MI_OS_HAS_GUARD_MARKS`)
+  _Atomic(size_t)     used_protect;         // set if a guard used memory protection (or if marks are not allowed)
+} mi_guard_state_t;
+
 // A memory arena
 typedef struct mi_arena_s {
   mi_memid_t          memid;                // provenance of the memory area
@@ -584,6 +629,7 @@ typedef struct mi_arena_s {
 
   size_t              total_size;           // for (user given) memory more than MI_ARENA_MAX_SIZE, we use N arena's to cover it. The first (parent) has the total size (and the other sub-arena's 0).
   mi_arena_t*         parent;               // if this is a sub arena, this points to the first one in the memory area.
+  mi_guard_state_t    guard_state;          // how guard pages were set in this arena
 
   mi_bbitmap_t*       slices_free;          // is the slice free? (a binned bitmap with size classes)
   mi_bitmap_t*        slices_committed;     // is the slice committed? (i.e. accessible)

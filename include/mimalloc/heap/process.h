@@ -19,11 +19,13 @@ terms of the MIT license. A copy of the license can be found in the file
 
 mi_heap_t*    _mi_subproc_heap_main(mi_subproc_t* subproc);
 mi_theap_t*   _mi_theap_main(void);  // current thread's backing theap, without initialization
+mi_theap_t*   _mi_theap_default_or_main(void);  // default theap, or the main theap if the default is detached (as its heap was deleted)
+mi_tld_t*     _mi_thread_tld(void);             // tld of the current thread, or NULL if the thread is not initialized or done
 mi_page_t*    _mi_page_empty_get(void);
 void          _mi_auto_process_init(void);
 void mi_cdecl _mi_auto_process_done(void) mi_attr_noexcept;
 bool          _mi_preloading(void);           // true while the C runtime is not initialized yet
-void          _mi_thread_done(mi_theap_t* theap);
+void          _mi_thread_done(mi_ptr_signed(mi_theap_t) theap);
 mi_theap_t*   _mi_thread_init(void);
 mi_theap_t*   _mi_thread_init_with_heap(mi_heap_t* heap);
 bool          _mi_is_empty_theap(const mi_theap_t* theap);
@@ -106,6 +108,8 @@ typedef struct mi_process_sealed_s {
   mi_bitmap_t*        thread_locals_free;       // bitmap of free thread local slots (1=free, 0=in-use) without memory tag (written under `_mi_process.thread_locals_lock`)
   mi_memid_t          thread_locals_memid;      // provenance of `thread_locals_free` (a malloc base is stored without memory tag)
   mi_profiler_t*      profile_env_profiler;     // the pprof profiler if `MIMALLOC_PROFILE` was set, without memory tag (see `profile/pprof.c`)
+  mi_profiler_t*      profile_auto_profiler;    // the profiler for auto activation, without memory tag (allocated on demand and released at process termination, see `profile/usdt.c`)
+  bool                profile_auto_disabled;    // set once a profiler is used explicitly instead (see `mi_usdt_profiler_new`)
 } mi_process_sealed_t;
 
 
@@ -190,6 +194,7 @@ typedef struct mi_process_s {
   mi_fork_state_t     fork;                     // fork state (see `heap/subproc.c`)
   mi_lock_t           subprocs_lock;            // initialized in `_mi_subproc_main_init` (as a zero lock is invalid on some platforms)
   mi_atomic_guard_t   profile_snapshot_guard;   // allow only one thread at a time to take a profile snapshot
+  mi_atomic_guard_t   profile_auto_guard;       // allow only one thread at a time to auto (de)activate a profiler
   mi_atomic_guard_t   arena_purge_guard;        // allow only one thread at a time to purge arenas
 
   // arrays last
@@ -267,8 +272,8 @@ mi_process_sealed_t* _mi_process_unseal(void);
 void                 _mi_process_seal(void);
 
 // Set or get a callback function and argument pair in the sealed process data (as a consistent pair).
-void  _mi_process_set_callback(const _Atomic(void*)* pfun, const _Atomic(void*)* parg, void* fun, void* arg);
-void* _mi_process_get_callback(const _Atomic(void*)* pfun, const _Atomic(void*)* parg, void** arg);
+void  _mi_process_set_callback(_Atomic(void*) const* pfun, _Atomic(void*) const* parg, void* fun, void* arg);
+void* _mi_process_get_callback(_Atomic(void*) const* pfun, _Atomic(void*) const* parg, void** arg);
 
 // Write the sealed-once process data (and take a lock); must be followed by `_mi_process_seal_once`.
 // This is only allowed during process initialization (and is a fatal error afterwards).

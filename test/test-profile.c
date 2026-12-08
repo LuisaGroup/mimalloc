@@ -15,6 +15,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc.h"
 #include "mimalloc-profile.h"
 #include "mimalloc/decl.h"
+#include "mimalloc/types.h"    // MI_PROFILERS_MAX
 #include "testhelper.h"
 
 // ---------------------------------------------------------------------------
@@ -67,13 +68,17 @@ static void mi_cdecl on_free(mi_profiler_t* profiler, mi_profiler_sample_data_t*
 
 static my_profiler_t my_profiler = {
   { // profiler_t
+    MI_PROFILE_VERSION,
+    "test",          // name
     NULL,            // reserved
     sizeof(void*),   // needed sample data size
     0,               // initial sample rate (default)
+    true,            // fixed sample rate (deterministic)
     &on_alloc,
     &on_free,
     NULL,            // on_realloc
     NULL,            // on_snapshot
+    NULL, NULL,      // reserved
   },
   0, 0, 0, 0, NULL
 };
@@ -137,7 +142,56 @@ bool test_profiler_samples(void) {
   return true;
 }
 
+static void test_profiler_aligned(void) {
+  CHECK_BODY("profiler: aligned allocation reports the returned pointer and requested size") {
+    const size_t size = 4 * TEST_THRESHOLD;
+    const uint64_t allocs = my_profiler.alloc_count;
+    const uint64_t frees = my_profiler.free_count;
+    void* p = mi_malloc_aligned_at(size, 4096, 1);
+    result = (p != NULL && my_profiler.alloc_count == allocs + 1 &&
+              my_profiler.last_ptr == p && my_profiler.last_size == size);
+    mi_free(p);
+    result = result && my_profiler.free_count == frees + 1;
+  }
+}
+
 #define MAXLOOP 100000
+
+static void test_profiler_overaligned_singleton(void) {
+  CHECK_BODY("profiler: over-aligned singleton reports the aligned pointer on allocation and free") {
+    const size_t size = 4 * TEST_THRESHOLD;
+    const size_t alignment = 2 * MI_PAGE_MAX_OVERALLOC_ALIGN;
+    const uint64_t allocs = my_profiler.alloc_count;
+    const uint64_t frees = my_profiler.free_count;
+    uint8_t* p = (uint8_t*)mi_zalloc_aligned(size, alignment);
+    result = (p != NULL && (uintptr_t)p % alignment == 0 && mi_usable_size(p) >= size &&
+              p[0] == 0 && p[size-1] == 0 && my_profiler.alloc_count == allocs + 1 &&
+              my_profiler.last_ptr == p && my_profiler.last_size == size);
+    mi_free(p);
+    result = result && my_profiler.free_count == frees + 1;
+  }
+  CHECK_BODY("profiler: small over-aligned singleton reports the original request size") {
+    const uint64_t before = my_profiler.alloc_count;
+    for (int i = 0; i < MAXLOOP && my_profiler.alloc_count == before; i++) {
+      void* p = mi_malloc_aligned(24, 2 * MI_PAGE_MAX_OVERALLOC_ALIGN);
+      if (p==NULL) break;
+      mi_free(p);
+    }
+    result = (my_profiler.alloc_count > before && my_profiler.last_size == 24);
+  }
+}
+
+static void test_profiler_aligned_size_class(void) {
+  CHECK_BODY("profiler: a promoted aligned size class preserves the requested size") {
+    const uint64_t before = my_profiler.alloc_count;
+    for (int i = 0; i < MAXLOOP && my_profiler.alloc_count == before; i++) {
+      void* p = mi_malloc_aligned(24, 64);
+      if (p==NULL) break;
+      mi_free(p);
+    }
+    result = (my_profiler.alloc_count > before && my_profiler.last_size == 24);
+  }
+}
 
 bool test_profiler_record_fields(void) {
   CHECK_BODY("profiler: record ptr and size are non-zero") {
@@ -201,7 +255,7 @@ bool test_profiler_free_count_le_alloc_count(void) {
 }
 
 static my_profiler_t my_profiler2 = {
-  { NULL, sizeof(void*), 0, &on_alloc, &on_free, NULL, NULL },
+  { MI_PROFILE_VERSION, "test2", NULL, sizeof(void*), 0, true, &on_alloc, &on_free, NULL, NULL, NULL, NULL },
   0, 0, 0, 0, NULL
 };
 
@@ -292,6 +346,54 @@ static void test_profiler_disabled_heap(void) {
   }
 }
 
+static my_profiler_t my_profilers[MI_PROFILERS_MAX];
+
+static void test_profiler_multiple(void) {
+  #if MI_PROFILERS_MAX > 1
+  CHECK_BODY("profiler: multiple profilers co-sample and can be detached separately") {
+    mi_profile(NULL);
+    my_profiler2.alloc_count = my_profiler2.free_count = 0;
+    result = mi_profile(&my_profiler.profiler) && mi_profile(&my_profiler2.profiler) && !mi_profile(&my_profiler.profiler);
+    // both start at a sample rate of 1 on the main theap and then use the same fixed rate, so they always co-sample
+    mi_profiler_start(&my_profiler.profiler);
+    mi_profiler_start(&my_profiler2.profiler);
+    const uint64_t alloc_before = my_profiler.alloc_count;
+    const uint64_t free_before = my_profiler.free_count;
+    void* p = allocate_sampled(&my_profiler2);
+    result = result && p != NULL && my_profiler.alloc_count == alloc_before + 1 && my_profiler.last_ptr == p && my_profiler2.last_ptr == p;
+    mi_free(p);
+    result = result && my_profiler.free_count == free_before + 1 && my_profiler2.free_count == 1;
+    // after detaching the first profiler, only the second one keeps sampling
+    result = mi_profile_detach(&my_profiler.profiler) && !mi_profile_detach(&my_profiler.profiler) && result;
+    const uint64_t alloc_count = my_profiler.alloc_count;
+    p = allocate_sampled(&my_profiler2);
+    result = result && p != NULL && my_profiler.alloc_count == alloc_count;
+    mi_free(p);
+    result = result && my_profiler2.free_count == 2;
+    mi_profiler_stop(&my_profiler.profiler);
+    mi_profiler_stop(&my_profiler2.profiler);
+    mi_profile(NULL);
+  }
+  #endif
+  CHECK_BODY("profiler: at most MI_PROFILERS_MAX profilers can be attached") {
+    for (size_t i = 0; i < MI_PROFILERS_MAX; i++) {
+      my_profilers[i] = my_profiler2;
+      result = mi_profile(&my_profilers[i].profiler) && result;
+    }
+    result = !mi_profile(&my_profiler.profiler) && result;
+    result = mi_profile_detach(&my_profilers[0].profiler) && mi_profile(&my_profiler.profiler) && result;
+    mi_profile(NULL);
+  }
+}
+
+static void test_profiler_version(void) {
+  CHECK_BODY("profiler: a profiler with another version is not attached") {
+    static my_profiler_t old_profiler = { { 0 /* version */, NULL, NULL, sizeof(void*), 0, true, &on_alloc, &on_free, NULL, NULL, NULL, NULL }, 0, 0, 0, 0, NULL };
+    result = !mi_profile(&old_profiler.profiler) && mi_profile(&my_profiler.profiler);
+    mi_profile(NULL);
+  }
+}
+
 int main(void) {
   mi_profile(&my_profiler.profiler);
   mi_profiler_start(&my_profiler.profiler);
@@ -301,11 +403,16 @@ int main(void) {
   #endif
   test_profiler_upscaled_at_least_size();
   test_profiler_samples();
+  test_profiler_aligned();
+  test_profiler_overaligned_singleton();
+  test_profiler_aligned_size_class();
   test_profiler_record_fields();
   test_profiler_on_free_called();
   test_profiler_free_count_le_alloc_count();
   test_profiler_switch();
   test_profiler_disabled_heap();
+  test_profiler_multiple();
+  test_profiler_version();
 
   return print_test_summary();
 }

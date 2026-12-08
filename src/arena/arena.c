@@ -585,6 +585,11 @@ static mi_arena_t* mi_arena_initialize(mi_subproc_t* subproc, void* start,
   arena->commit_fun_arg = commit_fun_arg;
   arena->parent = parent;
   arena->total_size = total_size;
+  // only allow guard marks in memory we allocated ourselves (sub arena's have no memid of their own)
+  const mi_memid_t backing = (parent != NULL ? parent->memid : memid);
+  const bool allow_marks = (mi_memid_is_os(backing) && !backing.is_os_huge);
+  arena->guard_state.used_mark = 0;
+  arena->guard_state.used_protect = (allow_marks ? 0 : 1);
 
   // init bitmaps
   uint8_t* base = mi_arena_start(arena) + bitmap_base;

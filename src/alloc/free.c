@@ -77,7 +77,7 @@ static inline mi_block_t* mi_block_free_clear(const mi_page_t* page, mi_block_t*
   return block;
 }
 
-#if MI_SECURE>=2
+#if MI_SECURE>=1
 static mi_decl_noinline mi_decl_cold void mi_free_double_immediate(const mi_page_t* page, const mi_block_t* block) {
   _mi_error_message(EAGAIN, "double free detected of block %p with size %zu\n", block, mi_page_block_size(page));
 }
@@ -88,13 +88,12 @@ static inline void mi_free_block_local(mi_page_t* page, mi_block_t* block, bool 
   // checks
   size_t usable_size;
   if mi_unlikely(!mi_check_padding_on_free(page, block, was_guarded, &usable_size)) return;
-  #if MI_SECURE>=2
+  #if MI_SECURE>=1
   // cheap check for an immediate double free (other double frees are detected on allocation or when the page is freed)
   if mi_unlikely(block == page->local_free) { mi_free_double_immediate(page, block); return; }
   #endif
   if mi_unlikely(!mi_check_double_free(page,block)) return;  // usually checked with padding
 
-  // mi_stat_free(page, block);
   block = mi_block_free_clear(page, block, was_guarded, memtag);  // (before tracking the free)
   mi_track_free_size(block, usable_size);
 
@@ -105,6 +104,7 @@ static inline void mi_free_block_local(mi_page_t* page, mi_block_t* block, bool 
 
   // actual free: push on the local free list fast-path
   mi_used_t xused = page->xused;
+  mi_opaque(page);                // no paired load of `xused` and `local_free`
   mi_block_t* lfree = page->local_free;
   xused.used_alloc--;
   mi_block_set_next(page, block, lfree);
@@ -125,6 +125,50 @@ static inline void mi_free_block_local(mi_page_t* page, mi_block_t* block, bool 
 
 // Forward declaration for multi-threaded collect
 static mi_decl_func_align void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t* mt_free, bool allow_reclaim) mi_attr_noexcept;
+
+#if MI_BATCH_SPLICE
+// Splice the `count-1` blocks after `head` (up to `tail`) into the local free list of an owned page
+// (experimental: used when a published batch takes ownership of an abandoned page).
+static void mi_decl_noinline mi_free_block_mt_splice(mi_page_t* page, mi_block_t* head, mi_block_t* tail, size_t count) {
+  mi_assert_internal(mi_page_is_owned(page));
+  mi_assert_internal(count > 1 && count <= mi_page_used(page));
+  mi_block_t* const first = mi_block_next(page, head);
+  mi_block_set_next(page, head, mi_block_next(page, tail));  // keep `head` in the thread free list
+  mi_block_set_next(page, tail, page->local_free);
+  page->local_free = first;
+  page->xused.used_alloc -= (count - 1);
+}
+#endif
+
+// Publish a list of `count` blocks from `head` to `tail` to the thread free list of a page
+static inline void mi_free_block_mt_publish_n(mi_page_t* page, mi_block_t* head, mi_block_t* tail, size_t count, bool allow_reclaim) {
+  MI_UNUSED(count);
+  mi_thread_free_t tf_old = mi_atomic_load_relaxed(&page->xthread_free);
+  mi_thread_free_t tf_new;
+  const mi_page_codec_t codec = mi_page_codec(page);  // load before the loop as the CAS prevents hoisting the loads
+  do {
+    mi_block_set_next_ex(&codec, tail, mi_tf_block(tf_old));
+    tf_new = mi_tf_create(head, true);
+  } while (!mi_atomic_cas_weak_acq_rel(&page->xthread_free, &tf_old, tf_new));
+
+  // The page may be gone after publication unless this CAS acquired ownership.
+  mi_assert_internal(mi_tf_is_owned(tf_new));
+  const bool is_newly_owned = !mi_tf_is_owned(tf_old); // && mi_tf_is_owned(tf_new)
+  if (is_newly_owned) {
+    mi_assert_internal(mi_page_is_abandoned(page));
+    #if MI_BATCH_SPLICE
+    if (count > 1 && page->block_size <= MI_SMALL_SIZE_MAX) { mi_free_block_mt_splice(page, head, tail, count); }
+    #endif
+    mi_free_try_collect_mt(page, head, allow_reclaim);
+  }
+}
+
+static inline void mi_free_block_mt_publish(mi_page_t* page, mi_block_t* head, mi_block_t* tail, bool allow_reclaim) {
+  mi_free_block_mt_publish_n(page, head, tail, 1, allow_reclaim);
+}
+
+// We can also batch remote free's
+mi_decl_maybe_unused static mi_decl_func_align mi_decl_noinline void mi_free_block_mt_batch(mi_page_t* page, mi_block_t* block);
 
 // Free a block multi-threaded
 #if defined(_MSC_VER)
@@ -147,23 +191,13 @@ void mi_free_block_mt(mi_page_t* page, mi_block_t* block, bool was_guarded, bool
   }
   #endif
 
-  // push atomically on the page thread free list
-  // mi_theap_t* theap = _mi_page_associated_theap_peek(page);
-  mi_thread_free_t tf_new;
-  mi_thread_free_t tf_old = mi_atomic_load_relaxed(&page->xthread_free);
-  do {
-    mi_block_set_next(page, block, mi_tf_block(tf_old));
-    tf_new = mi_tf_create(block, true);
-  } while(!mi_atomic_cas_weak_acq_rel(&page->xthread_free, &tf_old, tf_new));
-
-  // and atomically try to collect the page if it was abandoned
-  mi_assert_internal(mi_tf_is_owned(tf_new));
-  const bool is_newly_owned = !mi_tf_is_owned(tf_old); // && mi_tf_is_owned(tf_new)
-  if (is_newly_owned) {
-    mi_assert_internal(mi_page_is_abandoned(page));
-    // mi_assert_internal(!mi_page_is_abandoned_mapped(page));
-    mi_free_try_collect_mt(page, block, allow_reclaim);
+  #if MI_FREE_BATCH
+  if (allow_reclaim && !was_guarded) {
+    mi_free_block_mt_batch(page, block);
+    return;
   }
+  #endif
+  mi_free_block_mt_publish(page, block, block, allow_reclaim);
 }
 
 
@@ -380,7 +414,7 @@ static mi_decl_forceinline bool mi_ptr_page_is_valid_ex(const void* p, const cha
   // the page map maps all slices of a page, so `p` may still point below the page start (into the page meta data,
   // guard page, or alignment padding), or beyond the blocks handed out (`capacity`); freeing such pointer would
   // corrupt the free list. The unsigned difference checks both cases at once (as `p < page_start` wraps around).
-  if mi_unlikely((size_t)(mi_addr(p) - mi_addr(mi_page_start(page))) >= mi_atomic_load_relaxed(&page->capacity_size)) {
+  if mi_unlikely((size_t)(mi_addr(p) - mi_addr(mi_page_start(page))) >= mi_page_capacity_size(page)) {
     #if MI_DEBUG
     return mi_ptr_invalid(msg, p, "");
     #else
@@ -407,17 +441,14 @@ static mi_decl_forceinline bool mi_ptr_page_is_valid(const void* p, const char* 
 }
 
 static mi_decl_forceinline mi_page_t* mi_ptr_page_validate(const void* p, const char* msg) {
-  mi_page_t* page;
+  mi_page_t* page = NULL;
   return (mi_ptr_page_is_valid(p,msg,&page) ? page : NULL);
 }
 
 #if MI_SECURE>=2
-// Is `p` at the start of a block? `diff` is a multiple of `block_size` iff `diff * ceil(2^64/block_size) mod 2^64 < ceil(2^64/block_size)`
-// (for `diff < 2^32`) (Lemire, Kaser, and Kurz, "Faster remainder by direct computation", 2019).
-// With a single block in the page, `block_recip == 1` and this checks `diff == 0`.
+// Is `p` at the start of a block?
 static inline bool mi_page_is_block_start(const mi_page_t* page, const void* p) {
-  const uint64_t diff = mi_addr(p) - mi_addr(mi_page_start(page));
-  return (diff * page->block_recip < page->block_recip);
+  return mi_page_is_block_offset(page, mi_addr(p) - mi_addr(mi_page_start(page)));
 }
 
 // Free a pointer that is not at the start of a block: either an interior pointer
@@ -474,7 +505,7 @@ static mi_decl_forceinline void mi_free_nonnull(void* p, mi_page_t* page, bool a
   }
 }
 
-mi_decl_func_align void mi_free(void* p) mi_attr_noexcept {
+mi_decl_func_offset_align void mi_free(void* p) mi_attr_noexcept {
   mi_page_t* page = NULL;
   if mi_likely(mi_ptr_page_is_valid(p,"mi_free",&page)) {
     mi_free_nonnull(p, page, true /* allow reclaim? */);
@@ -517,14 +548,14 @@ void _mi_free_subproc_safe(void* p) mi_attr_noexcept {
   }
 }
 
-mi_decl_func_align void mi_free_small(void* p) mi_attr_noexcept {
+mi_decl_func_offset_align void mi_free_small(void* p) mi_attr_noexcept {
   mi_page_t* page = NULL;
   if mi_likely(mi_ptr_page_is_valid_ex(p,"mi_free_small",true /* is_small? */,true /*check p for null*/, &page)) {
     mi_free_nonnull(p, page, true /* allow reclaim? */);
   }
 }
 
-mi_decl_func_align void mi_free_small_nonnull(void* p) mi_attr_noexcept {
+mi_decl_func_offset_align void mi_free_small_nonnull(void* p) mi_attr_noexcept {
   mi_assert(p!=NULL);
   mi_page_t* page = NULL;
   if mi_likely(mi_ptr_page_is_valid_ex(p,"mi_free_small_nonnull",true /* is_small? */,false /*check p for null*/, &page)) {
@@ -566,10 +597,10 @@ mi_decl_func_align void mi_free_small_local_nonnull(void* p) mi_attr_noexcept {
 // Free variants
 // ------------------------------------------------------
 
-mi_decl_func_align void mi_free_size(void* p, size_t size) mi_attr_noexcept {
+mi_decl_func_offset_align void mi_free_sized(void* p, size_t size) mi_attr_noexcept {
   MI_UNUSED_RELEASE(size);
   #if MI_DEBUG
-    const mi_page_t* const page = mi_ptr_page_validate(p,"mi_free_size");
+    const mi_page_t* const page = mi_ptr_page_validate(p,"mi_free_sized");
     if (page==NULL) return;
     mi_assert(p!=NULL);
     const mi_block_t* block = _mi_page_ptr_unalign(page, p);
@@ -577,20 +608,20 @@ mi_decl_func_align void mi_free_size(void* p, size_t size) mi_attr_noexcept {
     const bool is_guarded = mi_block_ptr_is_guarded(block,p);  // guarded blocks are always in a non-small page
     if mi_unlikely(size > usable) {
       if (!is_guarded) {
-        _mi_error_message(EINVAL, "pointer %p is freed with 'mi_free_size' but the size %zu is greater than the usable size %zu\n", p, size, usable);
+        _mi_error_message(EINVAL, "pointer %p is freed with 'mi_free_sized' but the size %zu is greater than the usable size %zu\n", p, size, usable);
         mi_free(p);
         return;
       }
     }
     else if mi_unlikely(size <= MI_SMALL_SIZE_MAX && !mi_page_is_small(page) && !is_guarded) {
-      _mi_error_message(EINVAL, "pointer %p is freed with 'mi_free_size' with size %zu (<= MI_SMALL_SIZE_MAX), but it was allocated in a non-small page with block size %zu -- maybe a mismatched delete operator?\n", p, size, mi_page_block_size(page));
+      _mi_error_message(EINVAL, "pointer %p is freed with 'mi_free_sized' with size %zu (<= MI_SMALL_SIZE_MAX), but it was allocated in a non-small page with block size %zu -- maybe a mismatched delete operator?\n", p, size, mi_page_block_size(page));
       mi_free(p);
       return;
     }
   #endif
 
   // note: only use `mi_free_small` if small allocations are aligned.
-  // this allows building with `-DMI_OPT_FREE_SMALL=OFF` in case wrong sizes are passed to `mi_free_size`, see issue #1423
+  // this allows building with `-DMI_OPT_FREE_SMALL=OFF` in case wrong sizes are passed to `mi_free_sized`, see issue #1423
   #if MI_PAGE_META_SMALL_IS_ALIGNED
   if mi_likely(size <= MI_SMALL_SIZE_MAX) {
     mi_free_small(p);
@@ -602,13 +633,13 @@ mi_decl_func_align void mi_free_size(void* p, size_t size) mi_attr_noexcept {
   }
 }
 
-mi_decl_func_align void mi_free_size_aligned(void* p, size_t size, size_t alignment) mi_attr_noexcept {
+mi_decl_func_offset_align void mi_free_sized_aligned(void* p, size_t size, size_t alignment) mi_attr_noexcept {
   mi_assert((mi_addr(p) % alignment) == 0);
   // If the alignment is smaller than the `size`, then for `size <= MI_SMALL_SIZE_MAX`
-  // the block must be allocated within a small page and can thus be handled safely by `mi_free_size`.
+  // the block must be allocated within a small page and can thus be handled safely by `mi_free_sized`.
   // (since even with over-allocation the block size will be less than 2*MI_SMALL_SIZE_MAX <= MI_SMALL_OBJ_SIZE_MAX)
   if mi_likely(alignment <= size) {
-    mi_free_size(p,size);
+    mi_free_sized(p,size);
   }
   else {
     mi_free(p);
@@ -632,6 +663,10 @@ mi_decl_func_align bool mi_cfree(void* p) mi_attr_noexcept {
     return false;
   }
 }
+
+// deprecated
+void mi_free_size(void* p, size_t size) mi_attr_noexcept { mi_free_sized(p, size); }
+void mi_free_size_aligned(void* p, size_t size, size_t alignment) mi_attr_noexcept { mi_free_sized_aligned(p, size, alignment); }
 
 
 // --------------------------------------------------------------------------------------------
@@ -809,6 +844,154 @@ static void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t*
 
 
 // ------------------------------------------------------
+// Batch free'ing of cross-thread frees
+// ------------------------------------------------------
+
+static void mi_free_batch_publish(mi_theap_t* theap, mi_free_batch_entry_t* batch) {
+  MI_UNUSED_RELEASE(theap);
+  mi_page_t* const page = batch->page;
+  if (page == NULL) return;
+  mi_assert_internal(mi_page_heap(page) == mi_theap_heap(theap));
+  mi_block_t* const head = batch->head;
+  mi_block_t* const tail = batch->tail;
+  const size_t count = batch->count;
+  batch->count = 0;
+  batch->page = NULL;
+  batch->head = batch->tail = NULL;
+  // const bool allow_reclaim = (theap->tld != NULL && theap->tld->thread_id == _mi_prim_thread_id());
+  mi_free_block_mt_publish_n(page, head, tail, count, true);
+}
+
+void _mi_theap_free_batch_collect(mi_theap_t* theap) {
+  if (theap == NULL || theap->free_batch.batched_total == 0 || theap->free_batch.collecting) return;
+  const bool enabled = theap->free_batch.enabled;
+  theap->free_batch.enabled = false;
+  theap->free_batch.collecting = true;
+  for (size_t i = 0; i < MI_FREE_BATCH_COUNT; i++) {
+    mi_free_batch_publish(theap, &theap->free_batch.entries[i]);
+  }
+  theap->free_batch.batched_total = 0;
+  theap->free_batch.collecting = false;
+  theap->free_batch.enabled = enabled;
+}
+
+void _mi_tld_free_batch_collect(mi_tld_t* tld, bool disable) {
+  if (tld == NULL) return;
+  mi_assert_internal(tld->thread_id == _mi_prim_thread_id());
+  const bool was_disabled = tld->free_batch_disabled;
+  tld->free_batch_disabled = true;
+  mi_lock(&tld->theaps_lock) {
+    if (disable) {
+      for (mi_theap_t* theap = tld->theaps; theap != NULL; theap = theap->tnext) {
+        theap->free_batch.enabled = false;
+      }
+    }
+    for (mi_theap_t* theap = tld->theaps; theap != NULL; theap = theap->tnext) {
+      _mi_theap_free_batch_collect(theap);
+    }
+  }
+  if (!disable) { tld->free_batch_disabled = was_disabled; }
+}
+
+static inline void mi_free_batch_push(mi_theap_t* theap, mi_free_batch_entry_t* batch, mi_page_t* page, mi_block_t* block, size_t block_size) {
+  // Until publication these blocks remain counted as used and keep the page alive.
+  mi_block_set_next(page, block, batch->head);
+  batch->head = block;
+  batch->count++;
+  theap->free_batch.batched_total += block_size;
+  if mi_unlikely(theap->free_batch.batched_total >= MI_FREE_BATCH_BYTES) {
+    _mi_theap_free_batch_collect(theap);
+  }
+}
+
+static mi_decl_noinline void mi_free_batch_miss(mi_theap_t* theap, mi_free_batch_entry_t* batch, mi_page_t* page, mi_block_t* block, size_t block_size) {
+  if mi_unlikely(mi_page_thread_id(page) == MI_THREAD_ID_DETACHED) {
+    mi_free_block_mt_publish(page, block, block, true);
+    return;
+  }
+  if (batch->page != NULL) {
+    theap->free_batch.enabled = false;
+    theap->free_batch.collecting = true;
+    mi_free_batch_publish(theap, batch);
+    theap->free_batch.collecting = false;
+    theap->free_batch.enabled = true;
+  }
+  batch->page = page;
+  batch->tail = block;
+  mi_free_batch_push(theap, batch, page, block, block_size);
+}
+
+static inline void mi_free_block_mt_batch_in(mi_theap_t* theap, mi_page_t* page, mi_block_t* block, size_t block_size) {
+  // don't batch frees into our own abandoned pages so these can be reclaimed right away,
+  // nor into abandoned OS pages so these can be freed right away (as these may use scarce aligned virtual address space)
+  if mi_unlikely(!theap->free_batch.enabled ||
+                 (mi_page_is_abandoned(page) && (mi_page_theap_peek(page) == theap || page->memid.memkind != MI_MEM_ARENA)))
+  {
+    mi_free_block_mt_publish(page, block, block, true);
+    return;
+  }
+  uintptr_t key = (uintptr_t)page / MI_SMALL_PAGE_SIZE;
+  key ^= key >> 9;
+  key ^= key >> 17;
+  mi_free_batch_entry_t* const batch = &theap->free_batch.entries[key & (MI_FREE_BATCH_COUNT - 1)];
+  if mi_likely(batch->page == page) {
+    mi_free_batch_push(theap, batch, page, block, block_size);
+  }
+  else {
+    mi_free_batch_miss(theap, batch, page, block, block_size);
+  }
+}
+
+// Called if the cached theap does not belong to the heap of the page.
+// A free never creates a theap for (nor dereferences) a non-main heap: a thread that did not
+// allocate in it may free concurrently with a `mi_heap_delete` (see `mi_thread_heap_release`).
+static mi_decl_noinline void mi_free_block_mt_batch_init(mi_page_t* page, mi_block_t* block, mi_heap_t* heap, size_t block_size) {
+  // check first as meta-data pages are also freed during thread teardown
+  if mi_unlikely(mi_page_thread_id(page) == MI_THREAD_ID_DETACHED) {
+    mi_free_block_mt_publish(page, block, block, true);
+    return;
+  }
+  mi_theap_t* theap = _mi_theap_main();
+  if mi_unlikely(!mi_theap_is_initialized(theap) && !_mi_thread_is_done() && mi_is_process_heap_main(heap)) {
+    mi_thread_init();  // initialize free-only threads so they can batch as well (but don't re-initialize after `mi_thread_done`)
+    theap = _mi_theap_main();
+  }
+  if mi_unlikely(!mi_theap_is_initialized(theap) || mi_theap_heap_peek(theap) != heap ||
+                 theap->tld == NULL || theap->tld->free_batch_disabled) {
+    mi_free_block_mt_publish(page, block, block, true);
+    return;
+  }
+  mi_free_block_mt_batch_in(theap, page, block, block_size);
+}
+
+// Use the default theap in the common case, or otherwise the theap of the last used heap (or NULL)
+static inline mi_theap_t* mi_free_batch_theap(mi_heap_t* heap) {
+  mi_theap_t* const theap = _mi_theap_default();
+  #if MI_THEAP_INITASNULL
+  if mi_likely(theap!=NULL && mi_theap_heap_peek(theap)==heap) return theap;
+  #else
+  if mi_likely(mi_theap_heap_peek(theap)==heap) return theap;
+  #endif
+  return _mi_heap_theap_cached(heap);
+}
+
+mi_decl_maybe_unused static mi_decl_noinline void mi_free_block_mt_batch(mi_page_t* page, mi_block_t* block) {
+  const size_t block_size = mi_page_block_size(page);
+  if mi_unlikely(block_size > MI_MEDIUM_MAX_OBJ_SIZE || mi_page_is_singleton(page)) {  // don't keep singleton pages alive in a batch
+    mi_free_block_mt_publish(page, block, block, true);
+    return;
+  }
+  mi_heap_t* const heap = mi_page_heap(page);
+  mi_theap_t* const theap = mi_free_batch_theap(heap);  // only compares the heap pointer (as the heap may be deleted concurrently)
+  if mi_unlikely(theap == NULL) {
+    mi_free_block_mt_batch_init(page, block, heap, block_size);
+    return;
+  }
+  mi_free_block_mt_batch_in(theap, page, block, block_size);
+}
+
+
+// ------------------------------------------------------
 // Usable size
 // ------------------------------------------------------
 
@@ -880,7 +1063,7 @@ static bool mi_list_contains(const mi_page_t* page, const mi_block_t* list, cons
     count++;
   }
   if mi_unlikely(count > max_count) {
-    _mi_error_message(EFAULT, "corrupted %s list (possibly due to a double free)\n", list_kind);
+    _mi_error_message(EFAULT, "corrupted %s list in page %p with block size %zu (possibly due to a double free)\n", list_kind, page, mi_page_block_size(page));
   }
   return false;
 }
@@ -1008,7 +1191,7 @@ static bool mi_verify_padding(const mi_page_t* page, const mi_block_t* block, si
   mi_assert_internal(bsize >= delta);
   *size = bsize - delta;
   #if MI_PADDING_CHECK_BYTES
-  if (!mi_page_is_huge(page)) {
+  if (!mi_page_is_singleton(page)) {
     uint8_t* fill = (uint8_t*)block + bsize - delta;
     const size_t maxpad = (delta > MI_MAX_ALIGN_SIZE ? MI_MAX_ALIGN_SIZE : delta); // check at most the first N padding bytes
     mi_track_mem_defined(fill, maxpad);
@@ -1054,46 +1237,4 @@ mi_decl_nodiscard static bool mi_check_padding_on_free(const mi_page_t* page, co
   return true;
 }
 
-#endif
-
-// only maintain stats for smaller objects if requested
-#if 0 && (MI_STATS>0)
-static void mi_stat_free(const mi_page_t* page, const mi_block_t* block) {
-  MI_UNUSED(block);
-  mi_theap_t* theap = _mi_theap_default();
-  mi_lock_t* lock = NULL;
-  mi_subproc_t* const subproc = mi_page_subproc(page);
-  mi_theap_t* const theap_meta = subproc->theap_meta;
-  if mi_unlikely(!mi_theap_is_initialized(theap) || // can happen if free'd after thread_done was called (usually a thread cleanup call by the OS)
-                  // page->theap == subproc->theap_meta  .. but we cannot read `theap` if we don't own the page
-                  (theap_meta != NULL && mi_page_thread_id(page) == theap_meta->tld->thread_id)) {
-    theap = theap_meta;
-    lock = &subproc->theap_meta_lock;
-    mi_lock_acquire(lock);
-  }
-
-  const size_t bsize = mi_page_usable_block_size(page);
-  // #if (MI_STATS>=2)
-  // const size_t usize = mi_page_usable_size_of(page, block);
-  // mi_theap_stat_decrease(theap, malloc_requested, usize);
-  // #endif
-  if (bsize <= MI_LARGE_MAX_OBJ_SIZE) {
-    mi_theap_stat_decrease(theap, malloc_normal, bsize);
-    #if (MI_STATS > 1)
-    mi_theap_stat_decrease(theap, malloc_bins[_mi_bin(bsize)], 1);
-    #endif
-  }
-  else {
-    const size_t bpsize = mi_page_block_size(page);  // match stat in page.c:mi_huge_page_alloc
-    mi_theap_stat_decrease(theap, malloc_huge, bpsize);
-  }
-
-  if mi_unlikely(lock!=NULL) {
-    mi_lock_release(lock);
-  }
-}
-#else
-void mi_stat_free(const mi_page_t* page, const mi_block_t* block) {
-  MI_UNUSED(page); MI_UNUSED(block);
-}
 #endif
