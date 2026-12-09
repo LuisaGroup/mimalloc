@@ -208,17 +208,26 @@ static bool free_with_partial_publication(void) {
   const size_t budget = theap->free_batch.batched_total;
   if (budget == 0) return false;
   bool published = false;
+  size_t published_bytes = 0;
   for (size_t i = 0; i < MI_FREE_BATCH_COUNT; i++) {
     mi_free_batch_entry_t* const entry = &theap->free_batch.entries[i];
     if (entry->page != NULL) {
+      // the bytes of the published blocks leave the pending batch, so `mi_free_batch_publish` must
+      // subtract them from `batched_total` (the old bug left the budget inflated); capture the amount
+      // *before* publishing as the entry is reset by the call
+      published_bytes = entry->count * mi_page_block_size(entry->page);
+      if (published_bytes > budget) return false;  // the entries are part of `batched_total`
       mi_free_batch_publish(theap, entry);
       published = true;
       break;
     }
   }
-  if (!published || theap->free_batch.batched_total != budget) return false;
+  if (!published) return false;
+  // after the publication only the *not* published bytes may remain queued
+  if (theap->free_batch.batched_total != budget - published_bytes) return false;
   mi_free(blocks[1]);
-  if (theap->free_batch.batched_total != 2 * budget) return false;
+  // the next free queues another `budget` bytes on top of the remaining ones
+  if (theap->free_batch.batched_total != 2 * budget - published_bytes) return false;
   mi_collect(true);
   if (theap->free_batch.batched_total != 0) return false;
   for (size_t i = 2; i < block_count; i++) mi_free(blocks[i]);

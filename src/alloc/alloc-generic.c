@@ -128,8 +128,13 @@ static mi_decl_noinline mi_page_t* mi_page_queue_find_free_ex(mi_theap_t* theap,
       else if (mi_page_used(page) >= mi_page_used(page_candidate) && !mi_page_is_mostly_used(page)) { // && !mi_page_is_expandable(page)) {
         page_candidate = page;
       }
-      // if we find a non-expandable candidate, or searched for N pages, return with the best candidate
-      if (immediate_available || candidate_limit <= 0) {
+      // if the best candidate has free blocks, or we searched for N pages, return with the best candidate
+      // note: only stop on an *immediate* page if the candidate itself has free blocks. A page with
+      // free blocks that was just rejected by the heuristic above (it is mostly used, or less used
+      // than the candidate) must not end the search: the candidate is then an expandable page and
+      // allocating from it commits fresh memory, while a suitable page may be further ahead in the
+      // queue (and both are bounded by `candidate_limit`).
+      if (mi_page_immediate_available(page_candidate) || candidate_limit <= 0) {
         mi_assert_internal(page_candidate!=NULL);
         break;
       }
@@ -463,7 +468,9 @@ mi_decl_func_align mi_decl_restrict void* _mi_malloc_generic(mi_theap_t* theap, 
   // fast path objects that fit in a small page
   if mi_likely(mi_theap_is_initialized(theap) && mi_theap_has_valid_cookie(theap) && ++theap->generic_count < 1000 && mi_singleton_is_none(singleton_align)) {  // invalid handles are reported in the fallback
     const size_t req_size = size - MI_PADDING_SIZE;  // correct for padding_size in case of an overflow on `size`
-    if (req_size < MI_SMALL_MAX_OBJ_SIZE)
+    // note: the boundary is inclusive: `MI_SMALL_MAX_OBJ_SIZE` itself is a valid small bin
+    // (`bin 37`, block size `MI_SMALL_MAX_OBJ_SIZE`) and must not take the fallback
+    if (req_size <= MI_SMALL_MAX_OBJ_SIZE)
     {
       #if MI_SAMPLE
       if mi_likely(!mi_theap_should_sample(theap,req_size)) // ensure we don't need to take a sample
@@ -472,6 +479,11 @@ mi_decl_func_align mi_decl_restrict void* _mi_malloc_generic(mi_theap_t* theap, 
         mi_page_queue_t* pq = mi_page_queue(theap, size);
         mi_assert_internal(pq!=NULL && !mi_page_queue_is_singleton(pq));
         page = mi_page_queue_find_free(theap,pq);
+        // note: do not enable the check below: with padding (MI_DEBUG) the block size of the
+        // boundary bin moves one bin up (e.g. 12288 bytes instead of 10240 for a 64 KiB small page
+        // with 8-byte padding) and the page is then a regular medium page. This fast path only
+        // requires a non-singleton queue (`mi_assert_internal` above) whose block size covers the
+        // request (`mi_page_block_size(page) >= size`, asserted in `_mi_page_malloc_zero`).
         // mi_assert_internal(mi_page_block_size(page) <= MI_SMALL_MAX_OBJ_SIZE);
         if (page!=NULL) {
           if (ppage!=NULL) { *ppage = page; }

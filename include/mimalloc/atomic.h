@@ -709,11 +709,17 @@ void _mi_atomic_once_release(mi_atomic_once_t* once);      // defined in `util/l
 
 // The keys are stored as atomics: they are created lazily by racing threads (`_mi_pthread_key_create`)
 // while other threads read them on every thread local access (`mi_pthread_key_set`), so the reads are
-// free of data races, exactly like the Win32 TLS keys in `prim/prim-tls.h`. Creation, the initial
-// `pthread_setspecific` and deletion are additionally serialized by a lock in `util/libc.c` so a key
-// cannot be released while a creator is still setting its value (see `mi_pthread_key_delete`).
-// Note: the lock-free `mi_pthread_key_set` fast path can still race with a concurrent deletion; that is
-// inherent to deleting keys at shutdown while other threads may still set a value (as on Windows).
+// free of data races, exactly like the Win32 TLS keys in `prim/prim-tls.h`.
+// Only the *creation and publication* of the key index (`pthread_key_create` + the release store) is
+// serialized, by a file-scope lock in `util/libc.c`. The initial `pthread_setspecific` and deletion are
+// deliberately done outside that lock: both may allocate and re-enter the allocator (and blocking a
+// creator behind them could delay or hang a shutdown path), so do not move them under the lock.
+// Contract for deletion (`mi_pthread_key_delete`): it is lock-free (an atomic exchange back to
+// `MI_PTHREAD_KEY_INVALID` followed by `pthread_key_delete`) and therefore requires *lifecycle
+// quiescence* -- no other thread may concurrently create, set, or delete the same key, since POSIX
+// leaves `pthread_setspecific`/`pthread_key_delete` on a released key index undefined. It is only used
+// when the thread locals are torn down, when no thread may still create or set a key (as for the Win32
+// `TlsFree` path).
 mi_decl_noinline bool _mi_pthread_key_create(_Atomic(pthread_key_t)* pkey, void (*destruct)(void*), void* init);
 
 static inline void* mi_pthread_key_get(pthread_key_t key) {
@@ -730,8 +736,8 @@ static inline bool mi_pthread_key_set(_Atomic(pthread_key_t)* pkey, void* val) {
   else return true;
 }
 
-// Deletion is serialized with creation and the initial `pthread_setspecific` (see
-// `src/util/libc.c`), so it is out of line.
+// Deletion is lock-free (atomic exchange + `pthread_key_delete`, see `src/util/libc.c`) and requires
+// lifecycle quiescence (no concurrent create/set/delete of the same key), so it is out of line.
 void mi_pthread_key_delete(_Atomic(pthread_key_t)* pkey);
 #endif
 

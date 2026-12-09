@@ -153,17 +153,22 @@ static void mi_win_tls_slot_set(size_t slot, size_t extended_slot, void* value) 
 // keys are created lazily on first use so multiple threads can race to create the same key
 mi_decl_noinline bool _mi_win_tls_key_create(_Atomic(size_t)* pkey, void* init) {
   static mi_lock_t key_lock = MI_LOCK_INITIALIZER;
+  size_t key;
   mi_lock(&key_lock) {
-    if (mi_atomic_load_relaxed(pkey) == (size_t)MI_WIN_TLS_KEY_INVALID) {
-      mi_atomic_store_release(pkey, (size_t)TlsAlloc());
+    key = mi_atomic_load_relaxed(pkey);
+    if (key == (size_t)MI_WIN_TLS_KEY_INVALID) {
+      key = (size_t)TlsAlloc();
+      mi_atomic_store_release(pkey, key);  // publish (an invalid index stays invalid)
     }
   }
-  const size_t key = mi_atomic_load_acquire(pkey);
   if mi_unlikely(key == (size_t)MI_WIN_TLS_KEY_INVALID) {
     _mi_error_message(ENOMEM, "unable to allocate a thread local variable (error %lu)\n", GetLastError());
     return false;
   }
-  return mi_win_tls_key_set(pkey, init);
+  // `key` is the index created above or one published by another thread: never the invalid sentinel, and
+  // never re-read from `pkey` (a concurrent delete could have reset it in the meantime). The value is set
+  // outside the lock, mirroring the pthread key path (see `util/libc.c`).
+  return (init == NULL || TlsSetValue((DWORD)key, init) != 0);
 }
 
 void _mi_win_tls_key_delete(_Atomic(size_t)* pkey) {

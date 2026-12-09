@@ -37,6 +37,14 @@ on_load(function(target)
 		target:add("defines", "_CRT_SECURE_NO_WARNINGS")
 	elseif is_plat("linux") then
 		target:add("syslinks","pthread", "atomic", {public = true})
+		-- Compile the explicit MADV_HUGEPAGE advice out of the OS mapping path (this is what
+		-- avoids the THP memory bloat/defrag stalls). This is the same single macro that the
+		-- CMake build sets through its `MI_NO_THP` option (see `CMakeLists.txt`), which defaults
+		-- to ON on Linux -- parity between the build systems means exactly this macro.
+		-- It does *not* change the runtime THP policy: `MI_ALLOW_THP` keeps its default (FULL on
+		-- Linux), so THP detection, PR_SET_THP_DISABLE, and the minimal purge size are left
+		-- untouched (use `MI_ALLOW_THP=OFF` / `MIMALLOC_ALLOW_THP=0` for the irreversible one).
+		-- Keep both build files in sync when changing this.
 		target:add("defines", "MI_NO_THP")
 	else
 		target:add("syslinks","pthread", {public = true})

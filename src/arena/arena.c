@@ -1100,11 +1100,14 @@ int mi_reserve_huge_os_pages(size_t pages, double max_secs, size_t* pages_reserv
   _mi_warning_message("mi_reserve_huge_os_pages is deprecated: use mi_reserve_huge_os_pages_interleave/at instead\n");
   if (pages_reserved != NULL) *pages_reserved = 0;
   // Convert the (deprecated) timeout in seconds to milliseconds without undefined behavior:
-  // a negative or `NaN` timeout means "no timeout" and an infinite or huge timeout is clamped so the
-  // conversion to `size_t` stays in range (C11 6.3.1.4: out of range conversions are undefined).
+  // a negative or `NaN` timeout means "no timeout", and the result is clamped to a value that is always
+  // representable in a `size_t` on 32- and 64-bit platforms (an out of range double->size_t conversion
+  // is undefined, C11 6.3.1.4). `SIZE_MAX/4` rounds up to a power of two when converted to double, which
+  // still fits, and `max_msecs/1000.0` keeps the comparison free of overflow.
   size_t timeout_msecs = 0;
   if (max_secs > 0.0) {
-    const double msecs = (max_secs >= 1e15 ? 1e15 : max_secs * 1000.0);  // 1e15 msecs ~ 31000 years
+    const double max_msecs = (double)(SIZE_MAX/4);
+    const double msecs = (max_secs >= max_msecs/1000.0 ? max_msecs : max_secs * 1000.0);
     timeout_msecs = (size_t)msecs;
   }
   int err = mi_reserve_huge_os_pages_interleave(pages, 0, timeout_msecs);

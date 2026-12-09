@@ -251,31 +251,45 @@ void _mi_page_map_unsafe_destroy(void) {
   _mi_os_free_with_guards(subproc, pmap->memid);
 }
 
+// Allocate the sub map for `idx` (and publish it), or return the one already published.
+// The OS allocation and zeroing is done *outside* `pmap->lock` so threads that extend the page
+// map concurrently do not serialize on it (which is a slow OS operation, potentially including
+// guard page setup and memory tagging). The lock is only held to check-and-publish, which keeps
+// the protocol re-entrant safe: a user callback (invoked during the allocation below) or another
+// thread may publish a sub map for the same index first -- in that case the losing allocation is
+// freed (again outside the lock) and the published sub map is returned.
+// note: the page map entry for `idx` must be committed by the caller (see
+// `mi_page_map_ensure_submap_at`) as the entry is read directly.
 mi_decl_nodiscard static mi_decl_noinline mi_page_submap_t* mi_page_map_alloc_submap_at(mi_page_map_t* pmap, size_t idx) {
-  // sub map not yet allocated, alloc now
-  mi_page_submap_t* sub = NULL;
+  // fast path: already published (no lock, no OS allocation)
+  mi_page_submap_t* sub = mi_page_map_at(pmap, idx);
+  if mi_likely(sub != NULL) return sub;
+  // allocate and zero a fresh sub map without holding the lock
+  mi_subproc_t* const subproc = _mi_subproc_main();
+  mi_memid_t memid;
+  mi_page_submap_t* const sub_alloc = mi_page_map_alloc_submap(subproc, &memid);
+  if mi_unlikely(sub_alloc == NULL) {
+    _mi_warning_message("internal error: unable to extend the page map\n");
+    // a re-entrant call (from a user callback during the failed allocation) may still have
+    // published a sub map for this index: return it rather than dropping it
+    return mi_page_map_at(pmap, idx);
+  }
+  // publish under the lock (but never allocate or free in it)
+  mi_page_submap_t* published = NULL;
+  bool is_ours = false;
   mi_lock(&pmap->lock)
   {
-    sub = mi_page_map_at(pmap, idx); // reload
-    if (sub==NULL) // not yet allocated by another thread?
-    {
-      mi_subproc_t* const subproc = _mi_subproc_main();
-      mi_memid_t memid;
-      sub = mi_page_map_alloc_submap(subproc, &memid);
-      if (sub==NULL) {
-        _mi_warning_message("internal error: unable to extend the page map\n");
-      }
-      else if (mi_page_map_at(pmap, idx) != NULL) {
-        // allocated by a re-entrant call (from a user callback during the allocation)
-        _mi_os_free_with_guards(subproc, memid);
-        sub = mi_page_map_at(pmap, idx);
-      }
-      else {
-        mi_page_map_set_at(pmap, idx, sub);  // ok, since we hold the lock
-      }
+    published = mi_page_map_at(pmap, idx); // reload
+    if (published==NULL) {  // not yet published by another thread (or a re-entrant call)?
+      mi_page_map_set_at(pmap, idx, sub_alloc);
+      is_ours = true;
     }
   }
-  return sub;
+  if mi_likely(is_ours) return sub_alloc;
+  // lost the race: free the losing sub map outside the lock and use the published one
+  _mi_os_free_with_guards(subproc, memid);
+  mi_assert_internal(published != NULL);
+  return published;
 }
 
 mi_decl_nodiscard static bool mi_page_map_ensure_submap_at(mi_page_map_t* pmap, size_t idx, mi_page_submap_t** submap) {
@@ -293,14 +307,68 @@ mi_decl_nodiscard static bool mi_page_map_ensure_submap_at(mi_page_map_t* pmap, 
   return true;
 }
 
+// The result of a page-map lookup that must not extend the page map (see `mi_page_map_at_noextend`)
+typedef enum mi_page_map_lookup_e {
+  mi_page_map_lookup_none = 0,    // no sub map: the entry is not committed, or it holds NULL
+  mi_page_map_lookup_submap = 1,  // the entry holds a valid sub map
+  mi_page_map_lookup_invalid = 2  // the entry holds a value that does not authenticate (corruption)
+} mi_page_map_lookup_t;
+
+// Return the sub map for `idx` without extending the page map: `none` if the page map entry for
+// `idx` is not committed yet (and thus cannot contain a sub map), or if no sub map was allocated;
+// `invalid` if the entry holds a value that does not authenticate; and `submap` otherwise.
+// This never commits page map memory and never allocates a sub map (see `mi_page_map_set_range_prim`).
+// Note: `mi_page_map_at` cannot be used here as it reports a corruption as `EFAULT` and returns
+// `NULL`, which is indistinguishable from a missing sub map (and would be silently skipped).
+static mi_page_map_lookup_t mi_page_map_at_noextend(const mi_page_map_t* pmap, size_t idx, mi_page_submap_t** submap) {
+  mi_assert_internal(submap != NULL);
+  // acquire: `mi_page_map_store_committed` publishes the committed count (under `pmap->lock`)
+  // before a sub map pointer can be stored in the entry, so if the entry is not committed we
+  // must not (and need not) read it.
+  const size_t committed_count = mi_atomic_load_acquire(&mi_process_get_sealed()->page_map_committed);
+  if (idx >= committed_count) return mi_page_map_lookup_none;
+  const _Atomic(mi_ptr_signed(mi_page_submap_t))* const entry = &pmap->submaps[idx];
+  const mi_ptr_signed(mi_page_submap_t) sub_signed = mi_atomic_load_acquire(entry);
+  if (mi_ptr_signed_is_null(sub_signed)) return mi_page_map_lookup_none;  // no sub map published (zero initialized)
+  bool valid;
+  mi_page_submap_t* const sub = (mi_page_submap_t*)mi_ptr_auth_valid(sub_signed, mi_addr(entry), &valid);
+  if mi_unlikely(!valid) return mi_page_map_lookup_invalid;
+  *submap = sub;
+  return mi_page_map_lookup_submap;
+}
+
 static bool mi_page_map_set_range_prim(mi_page_map_t* pmap, mi_page_t* page, size_t idx, size_t sub_idx, size_t slice_count) {
   // is the page map area that contains the page address committed?
   while (slice_count > 0) {
     mi_page_submap_t* sub = NULL;
-    if (!mi_page_map_ensure_submap_at(pmap, idx, &sub)) {
-      return false;
-    };
-    mi_assert_internal(sub!=NULL);
+    if mi_likely(page != NULL) {
+      if (!mi_page_map_ensure_submap_at(pmap, idx, &sub)) {
+        return false;
+      };
+      mi_assert_internal(sub!=NULL);
+    }
+    else {
+      // Unregistering a range: never allocate or commit page map memory just to store `NULL`
+      // entries. A missing sub map (or an uncommitted page map entry) has no page pointers to
+      // clear: the *checked* lookups already read it as `NULL` for the whole index (see
+      // `mi_checked_ptr_page`, used with `MI_FREE_IS_CHECKED`, `MI_DEBUG`, `MI_SECURE`, PAC, or
+      // MTE). The unchecked lookup (`mi_unchecked_ptr_page`) requires a valid in-heap pointer to
+      // begin with, so skipping only affects addresses that were never registered -- such a
+      // lookup was already undefined behavior and stays that way (no page-map contract change).
+      const mi_page_map_lookup_t lookup = mi_page_map_at_noextend(pmap, idx, &sub);
+      if mi_unlikely(lookup != mi_page_map_lookup_submap) {
+        if (lookup == mi_page_map_lookup_invalid) {
+          // never silently skip a corrupted entry: the sub map pointer cannot be used, but the
+          // entry itself can be reset (and the corruption is reported)
+          mi_page_map_set_at(pmap, idx, NULL);
+          _mi_error_message(EFAULT, "corrupted page map entry at index %zu (pointer authentication failed)\n", idx);
+        }
+        slice_count -= mi_min(slice_count, MI_PAGE_MAP_SUB_COUNT - sub_idx);
+        idx++; // potentially wrap around to the next idx
+        sub_idx = 0;
+        continue;
+      }
+    }
     // set the offsets for the page; use atomic stores as the entries of a freed OS page can be set by another
     // thread that reallocates the same address range (and the OS unmap and map do not synchronize for TSAN)
     while (slice_count > 0 && sub_idx < MI_PAGE_MAP_SUB_COUNT) {
@@ -372,7 +440,10 @@ void _mi_page_map_unregister_range(void* start, size_t size) {
   const size_t slice_count = mi_divide_up(size, MI_ARENA_SLICE_SIZE);
   size_t sub_idx;
   const size_t idx = mi_page_map_index(start, &sub_idx);
-  mi_page_map_set_range(pmap, NULL, idx, sub_idx, slice_count);  // todo: avoid committing if not already committed?
+  // note: only existing sub maps are cleared; a range that was never registered does not commit
+  // nor allocate page map memory (see `mi_page_map_set_range_prim`). A corrupted entry is reset
+  // and reported instead of being skipped.
+  mi_page_map_set_range(pmap, NULL, idx, sub_idx, slice_count);
 }
 
 // Return NULL for invalid pointers

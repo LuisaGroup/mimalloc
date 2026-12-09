@@ -67,15 +67,6 @@ static inline void mi_realloc_shrink_in_place(const mi_page_t* page, void* p, si
   if mi_unlikely(size > MI_LARGE_MAX_OBJ_SIZE && newsize < size) { _mi_page_reset_tail(page, p, newsize, size); }
 }
 
-// Will `mi_realloc_shrink_in_place` actually reset the tail `[newsize, size)` of the block?
-// Mirrors the conditions in `alloc/alloc.c:_mi_page_reset_tail` (which is a no-op for smaller tails)
-// so an in-place reallocation can avoid faulting in and dirtying bytes that are released right after
-// (those read back as zero, so zero-initializing them first is wasted work).
-static inline bool mi_realloc_will_reset_tail(const mi_page_t* page, size_t newsize, size_t size) {
-  return (size > MI_LARGE_MAX_OBJ_SIZE && newsize < size &&
-          size - newsize >= _mi_os_page_size() && _mi_page_can_reset_tail(page));
-}
-
 // ---------------------------------------------------------------------------
 // Singleton alignment
 // ---------------------------------------------------------------------------

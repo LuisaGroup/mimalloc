@@ -285,47 +285,46 @@ void _mi_atomic_once_release(mi_atomic_once_t* once) {
 }
 
 #if MI_USE_PTHREADS
-// Key creation, the initial `pthread_setspecific` and key deletion are all serialized by this lock:
-// a deletion must not free a key between a creator storing it and setting its value (the creator would
-// then set a value on an already released key), and a key index must not be handed out again before a
-// deletion actually released it. It is a re-entrant `mi_lock_t` since `pthread_key_create` and
-// `pthread_setspecific` may allocate and re-enter the allocator.
+// Lazy key creation is serialized so exactly one thread creates (and publishes) the platform key:
+// without the lock, two racing creators could each create a key and one would be leaked (and a thread
+// could end up setting a value on a key that is not the published one). Readers never take the lock
+// (the slot is atomic) and neither `pthread_setspecific` nor `pthread_key_delete` is called while it is
+// held: both may allocate and re-enter the allocator, and blocking another creator behind them could
+// delay or hang a shutdown path.
 static mi_lock_t pthread_keys_lock = MI_LOCK_INITIALIZER;
 
 mi_decl_noinline bool _mi_pthread_key_create(_Atomic(pthread_key_t)* pkey, void (*destruct)(void*), void* init) {
   // keys are created lazily on first use so multiple threads can race to create the same key
   int err = 0;
+  pthread_key_t key;
   mi_lock(&pthread_keys_lock) {
-    pthread_key_t key = mi_atomic_load_relaxed(pkey);
+    key = mi_atomic_load_relaxed(pkey);
     if (key == MI_PTHREAD_KEY_INVALID) {
-      err = pthread_key_create(&key, destruct);
-      if (err != 0) { key = MI_PTHREAD_KEY_INVALID; }
-      else { mi_atomic_store_release(pkey, key); }  // atomic store so the lock-free readers see a valid key
-    }
-    if (err == 0 && init != NULL) {
-      // set the value while still holding the lock: a concurrent delete cannot have released `key` yet
-      pthread_setspecific(key, init);
-    }
-    if (err == 0) {
-      mi_assert_internal(mi_atomic_load_relaxed(pkey) == key);  // no delete can intervene while we hold the lock
-      mi_assert_internal(pthread_getspecific(key) == init);
+      err = pthread_key_create(&key, destruct);  // may allocate and re-enter (the lock is re-entrant)
+      if (err == 0) { mi_atomic_store_release(pkey, key); }  // publish so the lock-free readers see a valid key
     }
   }
   if mi_unlikely(err != 0) {
     _mi_error_message(ENOMEM, "unable to allocate a thread local variable (error %d)\n", err);
     return false;
   }
+  // `key` is either the key created above or one published by another thread, so it is never
+  // `MI_PTHREAD_KEY_INVALID`. The initial value is set outside the lock (see the comment on the lock).
+  // Note: like the Win32 TLS keys, deleting a key requires lifecycle quiescence: `mi_pthread_key_delete`
+  // is only called when the thread locals are torn down, when no thread may still create one.
+  if (init != NULL) {
+    pthread_setspecific(key, init);
+    mi_assert_internal(pthread_getspecific(key) == init);
+  }
   return true;
 }
 
 void mi_pthread_key_delete(_Atomic(pthread_key_t)* pkey) {
-  mi_lock(&pthread_keys_lock) {
-    const pthread_key_t key = mi_atomic_exchange_relaxed(pkey, MI_PTHREAD_KEY_INVALID);
-    if (key != MI_PTHREAD_KEY_INVALID) {
-      // release the index while still holding the lock so a concurrent create cannot reuse it before
-      // the platform has actually freed it
-      pthread_key_delete(key);
-    }
+  // claim the key with an atomic exchange (no lock, exactly like the Win32 `TlsFree` path): exactly one
+  // thread deletes it, and a deleting thread never blocks a creator that is still running
+  const pthread_key_t key = mi_atomic_exchange_relaxed(pkey, MI_PTHREAD_KEY_INVALID);
+  if (key != MI_PTHREAD_KEY_INVALID) {
+    pthread_key_delete(key);
   }
 }
 #endif

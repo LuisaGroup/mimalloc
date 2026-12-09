@@ -54,7 +54,27 @@ option(MI_LIBC_MUSL           "Enable this when linking with musl libc" OFF)
 
 # advanced
 option(MI_INSTALL_TOPLEVEL    "Install directly into $CMAKE_INSTALL_PREFIX instead of PREFIX/lib/mimalloc-version" OFF)
-option(MI_NO_THP              "Disable transparent huge pages support on Linux/Android for the mimalloc process only" OFF)
+# Compile the explicit `MADV_HUGEPAGE` advice out of the OS mapping path: this is the build-time
+# `MI_NO_THP` macro that the embedded XMake build passes on Linux (see `xmake.lua`), and parity
+# between the two build systems means exactly this macro -- nothing else.
+# It is *not* the runtime "no THP" policy (`MI_ALLOW_THP=OFF`, also documented as the `MI_NO_THP`
+# environment alias in `doc/mimalloc-doc.h`): that one disables THP for the whole process with
+# `PR_SET_THP_DISABLE`, turns THP detection off, and raises the minimal purge size to the large
+# page size -- all of which cannot be undone at runtime. `MI_NO_THP` only removes the `madvise`
+# call, so `MI_ALLOW_THP` keeps its own default (FULL on Linux, OFF on Android).
+# DEFAULT: ON on Linux (aligned with the XMake build) and OFF everywhere else -- including
+# Android, where XMake does not define it and `MI_ALLOW_THP` already defaults to OFF.
+# Cache caveat: this is a cached string; a value from an older configure (`MI_NO_THP:BOOL=OFF`)
+# is honoured as-is, so pass `-DMI_NO_THP=DEFAULT` (or ON) to get the platform default again.
+option_list(MI_NO_THP "DEFAULT;OFF;ON" "Compile out the explicit 'MADV_HUGEPAGE' advice on Linux/Android (the build-time MI_NO_THP macro, as in the XMake build): DEFAULT (ON on Linux, OFF otherwise), ON, or OFF. Does not change the runtime THP policy (see MI_ALLOW_THP).")
+if(MI_NO_THP STREQUAL "DEFAULT")
+  if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+    set(MI_NO_THP "ON")
+  else()
+    set(MI_NO_THP "OFF")
+  endif()
+endif()
+
 option(MI_FREE_USE_PAGEMAP    "Always use the page map when free-ing a pointer -- enable only for systems that don't support large OS aligned allocations well." OFF)
 option(MI_FREE_BATCH          "Batch cross-thread frees" ON)
 option(MI_PADDING             "Enable padding to detect heap block overflow (always on in DEBUG or SECURE mode, or with Valgrind/ASAN)" OFF)
@@ -723,7 +743,11 @@ endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
   if(MI_NO_THP)
-    set(MI_ALLOW_THP "OFF")
+    # define the macro (the same one the XMake build passes on Linux) so the explicit
+    # `MADV_HUGEPAGE` advice is compiled out; `MI_ALLOW_THP` is intentionally left at its own
+    # default here -- see the `MI_NO_THP` option description above
+    list(APPEND mi_defines MI_NO_THP)
+    message(STATUS "Compile out the transparent huge page advice (MI_NO_THP=ON)")
   endif()
   if(MI_ALLOW_THP STREQUAL "DEFAULT")
     if(CMAKE_SYSTEM_NAME MATCHES "Android")

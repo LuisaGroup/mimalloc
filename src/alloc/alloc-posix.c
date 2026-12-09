@@ -136,31 +136,38 @@ mi_decl_nodiscard mi_decl_restrict unsigned char* mi_mbsdup(const unsigned char*
   return (unsigned char*)mi_strdup((const char*)s);
 }
 
-// Read one environment variable into `result` (always nul terminated when it fits).
-// Returns 1 when the value was copied (its length excluding the nul is stored in `*plen`),
-// 0 when the variable is not set, -1 on error, and -2 when `result_size` is too small.
+// Read one environment variable into `result` (nul terminated when it fits).
+// Returns 1 when the value was copied (its length excluding the nul in `*plen`), 0 when the variable is
+// not set (or the environment is not available), -1 on a real error, and -2 when `result_size` is too
+// small. A set but empty variable ("NAME=") is copied as an empty string (like the CRT's `_dupenv_s`),
+// while a not-set variable leaves `*buf == NULL` in the callers below.
 //
-// We do not use `getenv`/`_wgetenv` here: those take (or assume) the CRT environment lock, return a
-// pointer into the CRT's environment block that a concurrent `_putenv`/`SetEnvironmentVariable` can
-// invalidate, and would need a second length scan. Instead:
-//   - Windows (desktop): `GetEnvironmentVariableA` copies a consistent value without the CRT lock
-//     (and also works before the CRT is initialized); it returns the length so no scan is needed.
-//   - elsewhere: the allocator's own `_mi_prim_getenv`, which walks the environment block where the
-//     platform allows it (`environ` on Linux/macOS) and falls back to `getenv` otherwise.
-// A concurrent `setenv` from another thread stays inherently racy -- POSIX offers no atomic copy --
-// but no CRT-internal state is touched and no pointer into the environment is kept alive.
-// Note: in a `MI_NO_GETENV` build the non-Windows primitive reports every variable as unset.
+// `getenv`/`_wgetenv` are not used: they take (or assume) the CRT environment lock and return a pointer
+// into the CRT's environment block that a concurrent `_putenv`/`SetEnvironmentVariable` can invalidate.
+// Instead:
+//  - Windows (desktop): `GetEnvironmentVariableA/W` copies a consistent value without the CRT lock (it
+//    also works before the CRT is initialized) and returns the length, so no extra scan is needed;
+//  - elsewhere: the allocator's own `_mi_prim_getenv`, which walks the environment block where the
+//    platform allows it (`environ` on Linux/macOS) and falls back to `getenv` otherwise. A concurrent
+//    `setenv` from another thread stays inherently racy (POSIX has no atomic copy), but no CRT state is
+//    touched and no pointer into the environment is kept alive;
+//  - in a `MI_NO_GETENV` build every variable is reported as not set on every platform (that is the
+//    purpose of the option), so the environment is never read there.
 static int mi_env_read(const char* name, char* result, size_t result_size, size_t* plen) mi_attr_noexcept {
-  #if defined(_WIN32) && (!defined(WINAPI_FAMILY) || (WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP))
+  #if MI_NO_GETENV
+  MI_UNUSED(name); MI_UNUSED(result); MI_UNUSED(result_size);
+  *plen = 0;
+  return 0;  // not set: this build has no environment access
+  #elif defined(_WIN32) && (!defined(WINAPI_FAMILY) || (WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP))
   if (result_size == 0 || result_size > (size_t)UINT32_MAX) return -1;
   result[0] = 0;
   SetLastError(0);
   const DWORD n = GetEnvironmentVariableA(name, result, (DWORD)result_size);
   if (n == 0) {
-    // a variable that is set but empty ("NAME=") also returns 0, without setting `ERROR_ENVVAR_NOT_FOUND`
-    if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return 0;  // not set
-    *plen = 0;
-    return 1;  // set but empty
+    const DWORD err = GetLastError();
+    if (err == ERROR_ENVVAR_NOT_FOUND) return 0;  // not set
+    if (err == 0) { *plen = 0; return 1; }  // set but empty ("NAME=")
+    return -1;  // real error
   }
   if (n >= (DWORD)result_size) return -2;  // `n` is the required size including the terminating nul
   *plen = (size_t)n;
@@ -168,9 +175,9 @@ static int mi_env_read(const char* name, char* result, size_t result_size, size_
   #else
   const int res = _mi_prim_getenv(name, result, result_size);
   if (res == 1) { *plen = _mi_strlen(result); return 1; }
-  if (res == 0) { return 0; }
-  if (res == -2) { return -2; }
-  return -1;
+  if (res == 0) { *plen = 0; return 0; }  // not set
+  if (res == -2) { return -2; }  // result_size too small
+  return 0;  // -1: environment not available (preloading, environ == NULL) -> not set
   #endif
 }
 
@@ -186,7 +193,7 @@ int mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept {
   size_t len = 0;
   int res = mi_env_read(name, value, cap, &len);
   while (res == -2) {
-    if (cap > (MI_MAX_ALLOC_SIZE/2)) { res = -1; break; }  // give up on absurdly long values
+    if (cap > (MI_MAX_ALLOC_SIZE/2)) { mi_free(heapbuf); return ENOMEM; }  // absurdly long value
     cap *= 2;
     char* const p = (char*)mi_malloc(cap);
     if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
@@ -195,27 +202,56 @@ int mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept {
     value = heapbuf;
     res = mi_env_read(name, value, cap, &len);
   }
+  int err = 0;
   if (res == 1) {
-    // copy once into an exact sized mimalloc buffer (the caller frees it with `mi_free`)
+    // copy once into an exactly sized mimalloc buffer (the caller frees it with `mi_free`)
     char* const p = (char*)mi_malloc(len+1);
-    if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
-    mi_memcpy(p, value, len+1);
-    *buf = p;
-    if (size != NULL) { *size = len+1; }
+    if (p == NULL) { err = ENOMEM; }
+    else {
+      mi_memcpy(p, value, len+1);
+      *buf = p;
+      if (size != NULL) { *size = len+1; }
+    }
   }
+  else if (res == -1) { err = EINVAL; }  // real error; "not set" (0) leaves `*buf == NULL` and `*size == 0`
   mi_free(heapbuf);
-  // success: `res==1` gives the copy in `*buf`, `res==0` (not set) leaves `*buf == NULL`
-  return (res < 0 ? EINVAL : 0);
+  return err;
+}
+
+#if !defined(_WIN32) || (defined(WINAPI_FAMILY) && (WINAPI_FAMILY != WINAPI_FAMILY_DESKTOP_APP))
+int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexcept {
+  if (size != NULL) *size = 0;
+  if (buf==NULL || name==NULL) return EINVAL;
+  *buf = NULL;
+  return EINVAL;  // wide environment access is not supported on this platform
+}
+#else
+// wide variant of `mi_env_read` (same semantics, Windows only)
+static int mi_wenv_read(const wchar_t* name, wchar_t* result, size_t result_size, size_t* plen) mi_attr_noexcept {
+  #if MI_NO_GETENV
+  MI_UNUSED(name); MI_UNUSED(result); MI_UNUSED(result_size);
+  *plen = 0;
+  return 0;  // not set: this build has no environment access
+  #else
+  if (result_size == 0 || result_size > (size_t)UINT32_MAX) return -1;
+  result[0] = 0;
+  SetLastError(0);
+  const DWORD n = GetEnvironmentVariableW(name, result, (DWORD)result_size);
+  if (n == 0) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_ENVVAR_NOT_FOUND) return 0;  // not set
+    if (err == 0) { *plen = 0; return 1; }  // set but empty
+    return -1;  // real error
+  }
+  if (n >= (DWORD)result_size) return -2;  // `n` is the required size including the terminating nul
+  *plen = (size_t)n;
+  return 1;
+  #endif
 }
 
 int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexcept {
   if (size != NULL) *size = 0;
   if (buf==NULL || name==NULL) return EINVAL;
-#if !defined(_WIN32) || (defined(WINAPI_FAMILY) && (WINAPI_FAMILY != WINAPI_FAMILY_DESKTOP_APP))
-  // not supported
-  *buf = NULL;
-  return EINVAL;
-#else
   *buf = NULL;
   // `GetEnvironmentVariableW` copies a consistent value without the CRT environment lock
   // (`_wgetenv` + `wcsdup` would take it, and a concurrent `_wputenv` can free the `_wgetenv` result).
@@ -223,36 +259,33 @@ int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexc
   wchar_t* heapbuf = NULL;
   wchar_t* value = stackbuf;
   size_t cap = sizeof(stackbuf)/sizeof(stackbuf[0]);
-  DWORD n = 0;
-  for (;;) {
-    SetLastError(0);
-    n = GetEnvironmentVariableW(name, value, (DWORD)cap);
-    if (n < (DWORD)cap) break;                                   // fits (n = length without nul)
-    if (cap > (MI_MAX_ALLOC_SIZE/sizeof(wchar_t))/2) { mi_free(heapbuf); return EINVAL; }
-    cap = (size_t)n + 1;                                         // `n` is the required size including nul
+  size_t len = 0;
+  int res = mi_wenv_read(name, value, cap, &len);
+  while (res == -2) {
+    if (cap > (MI_MAX_ALLOC_SIZE/sizeof(wchar_t))/2) { mi_free(heapbuf); return ENOMEM; }
+    cap *= 2;
     wchar_t* const p = (wchar_t*)mi_malloc(cap*sizeof(wchar_t));
     if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
     mi_free(heapbuf);
     heapbuf = p;
     value = heapbuf;
+    res = mi_wenv_read(name, value, cap, &len);
   }
   int err = 0;
-  if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
-    err = 0;                                                     // not set: `*buf` stays NULL
-  }
-  else {
-    wchar_t* const p = (wchar_t*)mi_malloc(((size_t)n + 1)*sizeof(wchar_t));
+  if (res == 1) {
+    wchar_t* const p = (wchar_t*)mi_malloc((len+1)*sizeof(wchar_t));
     if (p == NULL) { err = ENOMEM; }
     else {
-      mi_memcpy(p, value, ((size_t)n + 1)*sizeof(wchar_t));
+      mi_memcpy(p, value, (len+1)*sizeof(wchar_t));
       *buf = p;
-      if (size != NULL) { *size = (size_t)n + 1; }
+      if (size != NULL) { *size = len+1; }
     }
   }
+  else if (res == -1) { err = EINVAL; }  // real error; "not set" (0) leaves `*buf == NULL` and `*size == 0`
   mi_free(heapbuf);
   return err;
-#endif
 }
+#endif
 
 mi_decl_nodiscard void* mi_aligned_offset_recalloc(void* p, size_t newcount, size_t size, size_t alignment, size_t offset) mi_attr_noexcept { // Microsoft
   return (mi_recalloc_aligned_at)(p, newcount, size, alignment, offset);
