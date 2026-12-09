@@ -469,8 +469,8 @@ static void mi_arena_schedule_purge(mi_arena_t* arena, size_t slice_index, size_
 typedef struct mi_purge_visit_info_s {
   mi_msecs_t now;
   mi_msecs_t delay;
-  bool       all_purged;
-  bool       any_purged;
+  bool all_purged;   // true only if every visited range was purged (currently only used for diagnostics)
+  bool any_purged;   // true if at least one visited range was purged (the result of `mi_arena_try_purge`)
 } mi_purge_visit_info_t;
 
 static bool mi_arena_try_purge_range(mi_arena_t* arena, size_t slice_index, size_t slice_count) {
@@ -494,7 +494,8 @@ static bool mi_arena_try_purge_visitor(size_t slice_index, size_t slice_count, m
   // try to purge: first claim the free blocks
   if (mi_arena_try_purge_range(arena, slice_index, slice_count)) {
     vinfo->any_purged = true;
-    vinfo->all_purged = true;
+    // `all_purged` must stay `false` as soon as one earlier range could not be purged
+    // (it is `vinfo->all_purged && true`)
   }
   else if (slice_count > 1)
   {
@@ -504,6 +505,9 @@ static bool mi_arena_try_purge_visitor(size_t slice_index, size_t slice_count, m
       vinfo->any_purged = vinfo->any_purged || purged;
       vinfo->all_purged = vinfo->all_purged && purged;
     }
+  }
+  else {
+    vinfo->all_purged = false;  // a single slice range that could not be claimed
   }
   // don't clear the purge bits as that is done atomically be the _bitmap_forall_set_ranges
   // mi_bitmap_clearN(arena->slices_purge, slice_index, slice_count);

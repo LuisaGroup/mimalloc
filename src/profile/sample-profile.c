@@ -413,8 +413,51 @@ static mi_profiler_t* mi_heap_profiler_of_generation(const mi_heap_t* heap, size
   return NULL;
 }
 
+// Save/restore `tld->in_profiler` around a profiler `on_free` callback so allocations made by
+// the callback are not sampled (that could re-enter the profiler; see `mi_profiler_on_alloc`).
+// There is no allocating theap in a free path, so we guard the theap(s) a nested allocation on
+// this thread can use: the theap this thread associates with the heap (`_mi_heap_theap_peek`,
+// the same lookup that `alloc/free.c` uses) and the default theap when that is a different one.
+// Everything here is a plain thread local / thread-local-slot read: no allocation, no user
+// callback and no locking, and either theap may be absent (NULL), e.g. for a thread that only
+// frees or at shutdown:
+//  - `heap` may be NULL (a page without an owning heap, see `_mi_page_profile_on_free`), in which
+//    case the per-heap lookup is skipped entirely as it dereferences `heap->theap`;
+//  - `_mi_theap_default` only reads the platform thread local slot and authenticates it; on
+//    failure it returns NULL (or the static empty theap, `heap/process.c:_mi_theap_empty_get`)
+//    without initializing a thread or reporting an error (see `prim/prim-tls.h:mi_theap_tls_auth`).
+#define MI_PROFILER_FREE_GUARD_MAX (2)
+typedef struct mi_profiler_free_guard_s {
+  mi_tld_t* tld[MI_PROFILER_FREE_GUARD_MAX];
+  bool      saved[MI_PROFILER_FREE_GUARD_MAX];
+} mi_profiler_free_guard_t;
+
+static void mi_profiler_free_guard_enter(const mi_heap_t* heap, mi_profiler_free_guard_t* guard) {
+  for (size_t i = 0; i < MI_PROFILER_FREE_GUARD_MAX; i++) { guard->tld[i] = NULL; guard->saved[i] = false; }
+  if (heap != NULL) {
+    const mi_theap_t* const theap = _mi_heap_theap_peek(heap);  // this thread's theap for the heap (or NULL)
+    if (theap != NULL && theap->tld != NULL) { guard->tld[0] = theap->tld; }
+  }
+  const mi_theap_t* const dtheap = _mi_theap_default();        // may be NULL (thread not initialized/done)
+  if (dtheap != NULL && dtheap->tld != NULL && dtheap->tld != guard->tld[0]) { guard->tld[1] = dtheap->tld; }
+  for (size_t i = 0; i < MI_PROFILER_FREE_GUARD_MAX; i++) {
+    if (guard->tld[i] != NULL) {
+      guard->saved[i] = guard->tld[i]->in_profiler;
+      guard->tld[i]->in_profiler = true;
+    }
+  }
+}
+
+static void mi_profiler_free_guard_leave(mi_profiler_free_guard_t* guard) {
+  for (size_t i = 0; i < MI_PROFILER_FREE_GUARD_MAX; i++) {
+    if (guard->tld[i] != NULL) { guard->tld[i]->in_profiler = guard->saved[i]; }
+  }
+}
+
 void _mi_page_profile_on_free(mi_page_t* page, mi_block_t* block, void* p) {
   mi_assert_internal(mi_block_ptr_is_sampled(block,p));
+  // note: `mi_page_heap` asserts that a live page has a heap; in release builds it can be NULL for
+  // an abandoned page or during teardown, and then there is no heap to report the free to
   mi_heap_t* const heap = mi_page_heap(page);
   if (heap==NULL) return;
 
@@ -422,11 +465,14 @@ void _mi_page_profile_on_free(mi_page_t* page, mi_block_t* block, void* p) {
   // (as the sample data may otherwise refer to deallocated data from a previous profiler)
   mi_profiled_block_t* const pblock = (mi_profiled_block_t*)block;
   mi_profiled_entry_t* entry = (mi_profiled_entry_t*)(pblock + 1);
+  mi_profiler_free_guard_t guard;
+  mi_profiler_free_guard_enter(heap, &guard);
   for (size_t n = 0; n < pblock->count; n++) {
     mi_profiler_t* const prof = mi_heap_profiler_of_generation(heap, entry->profiler_state >> 1);
     if (prof!=NULL) { (*prof->on_free)(prof, &entry->sample_data, p, heap); }
     entry = (mi_profiled_entry_t*)((uint8_t*)entry + entry->size);
   }
+  mi_profiler_free_guard_leave(&guard);
 }
 
 

@@ -285,27 +285,48 @@ void _mi_atomic_once_release(mi_atomic_once_t* once) {
 }
 
 #if MI_USE_PTHREADS
-mi_decl_noinline bool _mi_pthread_key_create(pthread_key_t* pkey, void (*destruct)(void*), void* init) {
+// Key creation, the initial `pthread_setspecific` and key deletion are all serialized by this lock:
+// a deletion must not free a key between a creator storing it and setting its value (the creator would
+// then set a value on an already released key), and a key index must not be handed out again before a
+// deletion actually released it. It is a re-entrant `mi_lock_t` since `pthread_key_create` and
+// `pthread_setspecific` may allocate and re-enter the allocator.
+static mi_lock_t pthread_keys_lock = MI_LOCK_INITIALIZER;
+
+mi_decl_noinline bool _mi_pthread_key_create(_Atomic(pthread_key_t)* pkey, void (*destruct)(void*), void* init) {
   // keys are created lazily on first use so multiple threads can race to create the same key
-  static mi_lock_t key_lock = MI_LOCK_INITIALIZER;
   int err = 0;
-  mi_lock(&key_lock) {
-    if (*pkey == MI_PTHREAD_KEY_INVALID) {
-      pthread_key_t key;
-      err = pthread_key_create(&key,destruct);
-      if (err==0) { *pkey = key; }
+  mi_lock(&pthread_keys_lock) {
+    pthread_key_t key = mi_atomic_load_relaxed(pkey);
+    if (key == MI_PTHREAD_KEY_INVALID) {
+      err = pthread_key_create(&key, destruct);
+      if (err != 0) { key = MI_PTHREAD_KEY_INVALID; }
+      else { mi_atomic_store_release(pkey, key); }  // atomic store so the lock-free readers see a valid key
+    }
+    if (err == 0 && init != NULL) {
+      // set the value while still holding the lock: a concurrent delete cannot have released `key` yet
+      pthread_setspecific(key, init);
+    }
+    if (err == 0) {
+      mi_assert_internal(mi_atomic_load_relaxed(pkey) == key);  // no delete can intervene while we hold the lock
+      mi_assert_internal(pthread_getspecific(key) == init);
     }
   }
-  if mi_unlikely(err!=0) {
-    _mi_error_message(ENOMEM,"unable to allocate a thread local variable (error %d)\n", err);
+  if mi_unlikely(err != 0) {
+    _mi_error_message(ENOMEM, "unable to allocate a thread local variable (error %d)\n", err);
     return false;
   }
-  mi_assert_internal(*pkey != MI_PTHREAD_KEY_INVALID);
-  if (init!=NULL) {
-    pthread_setspecific(*pkey,init);
-  };
-  mi_assert_internal(pthread_getspecific(*pkey)==init);
   return true;
+}
+
+void mi_pthread_key_delete(_Atomic(pthread_key_t)* pkey) {
+  mi_lock(&pthread_keys_lock) {
+    const pthread_key_t key = mi_atomic_exchange_relaxed(pkey, MI_PTHREAD_KEY_INVALID);
+    if (key != MI_PTHREAD_KEY_INVALID) {
+      // release the index while still holding the lock so a concurrent create cannot reuse it before
+      // the platform has actually freed it
+      pthread_key_delete(key);
+    }
+  }
 }
 #endif
 

@@ -12,6 +12,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc.h"
 #include "mimalloc/types.h"
 #include "mimalloc/prim/os.h"
+#include "mimalloc/prim/prim.h" // _mi_prim_getenv (environment access without the CRT lock)
 #include "mimalloc/alloc/alloc.h"
 
 // ------------------------------------------------------
@@ -135,19 +136,76 @@ mi_decl_nodiscard mi_decl_restrict unsigned char* mi_mbsdup(const unsigned char*
   return (unsigned char*)mi_strdup((const char*)s);
 }
 
+// Read one environment variable into `result` (always nul terminated when it fits).
+// Returns 1 when the value was copied (its length excluding the nul is stored in `*plen`),
+// 0 when the variable is not set, -1 on error, and -2 when `result_size` is too small.
+//
+// We do not use `getenv`/`_wgetenv` here: those take (or assume) the CRT environment lock, return a
+// pointer into the CRT's environment block that a concurrent `_putenv`/`SetEnvironmentVariable` can
+// invalidate, and would need a second length scan. Instead:
+//   - Windows (desktop): `GetEnvironmentVariableA` copies a consistent value without the CRT lock
+//     (and also works before the CRT is initialized); it returns the length so no scan is needed.
+//   - elsewhere: the allocator's own `_mi_prim_getenv`, which walks the environment block where the
+//     platform allows it (`environ` on Linux/macOS) and falls back to `getenv` otherwise.
+// A concurrent `setenv` from another thread stays inherently racy -- POSIX offers no atomic copy --
+// but no CRT-internal state is touched and no pointer into the environment is kept alive.
+// Note: in a `MI_NO_GETENV` build the non-Windows primitive reports every variable as unset.
+static int mi_env_read(const char* name, char* result, size_t result_size, size_t* plen) mi_attr_noexcept {
+  #if defined(_WIN32) && (!defined(WINAPI_FAMILY) || (WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP))
+  if (result_size == 0 || result_size > (size_t)UINT32_MAX) return -1;
+  result[0] = 0;
+  SetLastError(0);
+  const DWORD n = GetEnvironmentVariableA(name, result, (DWORD)result_size);
+  if (n == 0) {
+    // a variable that is set but empty ("NAME=") also returns 0, without setting `ERROR_ENVVAR_NOT_FOUND`
+    if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return 0;  // not set
+    *plen = 0;
+    return 1;  // set but empty
+  }
+  if (n >= (DWORD)result_size) return -2;  // `n` is the required size including the terminating nul
+  *plen = (size_t)n;
+  return 1;
+  #else
+  const int res = _mi_prim_getenv(name, result, result_size);
+  if (res == 1) { *plen = _mi_strlen(result); return 1; }
+  if (res == 0) { return 0; }
+  if (res == -2) { return -2; }
+  return -1;
+  #endif
+}
+
 int mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept {
   if (size != NULL) *size = 0;
   if (buf==NULL || name==NULL) return EINVAL;
-  char* p = getenv(name);
-  if (p==NULL) {
-    *buf = NULL;
+  *buf = NULL;
+  // try a stack buffer first (the common case) and grow on the heap only for long values
+  char stackbuf[256];
+  char* heapbuf = NULL;
+  char* value = stackbuf;
+  size_t cap = sizeof(stackbuf);
+  size_t len = 0;
+  int res = mi_env_read(name, value, cap, &len);
+  while (res == -2) {
+    if (cap > (MI_MAX_ALLOC_SIZE/2)) { res = -1; break; }  // give up on absurdly long values
+    cap *= 2;
+    char* const p = (char*)mi_malloc(cap);
+    if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
+    mi_free(heapbuf);
+    heapbuf = p;
+    value = heapbuf;
+    res = mi_env_read(name, value, cap, &len);
   }
-  else {
-    *buf = mi_strdup(p);
-    if (*buf==NULL) return ENOMEM;
-    if (size != NULL) { *size = _mi_strlen(p) + 1; }    // cannot overflow as mi_strdup is limited to PTRDIFF_MAX
+  if (res == 1) {
+    // copy once into an exact sized mimalloc buffer (the caller frees it with `mi_free`)
+    char* const p = (char*)mi_malloc(len+1);
+    if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
+    mi_memcpy(p, value, len+1);
+    *buf = p;
+    if (size != NULL) { *size = len+1; }
   }
-  return 0;
+  mi_free(heapbuf);
+  // success: `res==1` gives the copy in `*buf`, `res==0` (not set) leaves `*buf == NULL`
+  return (res < 0 ? EINVAL : 0);
 }
 
 int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexcept {
@@ -158,16 +216,41 @@ int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexc
   *buf = NULL;
   return EINVAL;
 #else
-  wchar_t* p = (wchar_t*)_wgetenv(name);
-  if (p==NULL) {
-    *buf = NULL;
+  *buf = NULL;
+  // `GetEnvironmentVariableW` copies a consistent value without the CRT environment lock
+  // (`_wgetenv` + `wcsdup` would take it, and a concurrent `_wputenv` can free the `_wgetenv` result).
+  wchar_t stackbuf[256];
+  wchar_t* heapbuf = NULL;
+  wchar_t* value = stackbuf;
+  size_t cap = sizeof(stackbuf)/sizeof(stackbuf[0]);
+  DWORD n = 0;
+  for (;;) {
+    SetLastError(0);
+    n = GetEnvironmentVariableW(name, value, (DWORD)cap);
+    if (n < (DWORD)cap) break;                                   // fits (n = length without nul)
+    if (cap > (MI_MAX_ALLOC_SIZE/sizeof(wchar_t))/2) { mi_free(heapbuf); return EINVAL; }
+    cap = (size_t)n + 1;                                         // `n` is the required size including nul
+    wchar_t* const p = (wchar_t*)mi_malloc(cap*sizeof(wchar_t));
+    if (p == NULL) { mi_free(heapbuf); return ENOMEM; }
+    mi_free(heapbuf);
+    heapbuf = p;
+    value = heapbuf;
+  }
+  int err = 0;
+  if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+    err = 0;                                                     // not set: `*buf` stays NULL
   }
   else {
-    *buf = mi_wcsdup(p);
-    if (*buf==NULL) return ENOMEM;
-    if (size != NULL) { *size = wcslen(p) + 1; }  // cannot overflow as wcsdup is limited to PTRDIFF_MAX
+    wchar_t* const p = (wchar_t*)mi_malloc(((size_t)n + 1)*sizeof(wchar_t));
+    if (p == NULL) { err = ENOMEM; }
+    else {
+      mi_memcpy(p, value, ((size_t)n + 1)*sizeof(wchar_t));
+      *buf = p;
+      if (size != NULL) { *size = (size_t)n + 1; }
+    }
   }
-  return 0;
+  mi_free(heapbuf);
+  return err;
 #endif
 }
 

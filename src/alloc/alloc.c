@@ -603,7 +603,13 @@ static mi_decl_forceinline void* mi_theap_realloc_zero_ex(mi_theap_t* theap, voi
         // todo: do not track as the usable size is still the same in the free; adjust potential padding?
         // mi_track_resize(p,size,newsize)
         // if (newsize < size) { mi_track_mem_noaccess((uint8_t*)p + newsize, size - newsize); }
-        if (zero && newsize > oldsize) { mi_memzero((uint8_t*)p + oldsize, size - oldsize); }
+        if (zero && newsize > oldsize) {
+          // do not fault in and dirty the tail that `_mi_page_reset_tail` is about to reset:
+          // those bytes read back as zero anyway, so only zero up to `newsize`. Otherwise keep
+          // zeroing up to the usable size (issue #763).
+          const size_t zero_end = (mi_realloc_will_reset_tail(page, newsize, size) ? newsize : size);
+          mi_memzero((uint8_t*)p + oldsize, zero_end - oldsize);
+        }
         mi_realloc_shrink_in_place(page, p, newsize, size);
         void* const q = mi_ptr_bounded(p, mi_bounds_user_size(newsize));
         if (pusable_size_post!=NULL) { *pusable_size_post = _mi_page_usable_size(page,q); }

@@ -707,7 +707,14 @@ void _mi_atomic_once_release(mi_atomic_once_t* once);      // defined in `util/l
 #define MI_PTHREADS_GET_INVALID_KEY_IS_NULL  1
 #endif
 
-mi_decl_noinline bool _mi_pthread_key_create(pthread_key_t* pkey, void (*destruct)(void*), void* init);
+// The keys are stored as atomics: they are created lazily by racing threads (`_mi_pthread_key_create`)
+// while other threads read them on every thread local access (`mi_pthread_key_set`), so the reads are
+// free of data races, exactly like the Win32 TLS keys in `prim/prim-tls.h`. Creation, the initial
+// `pthread_setspecific` and deletion are additionally serialized by a lock in `util/libc.c` so a key
+// cannot be released while a creator is still setting its value (see `mi_pthread_key_delete`).
+// Note: the lock-free `mi_pthread_key_set` fast path can still race with a concurrent deletion; that is
+// inherent to deleting keys at shutdown while other threads may still set a value (as on Windows).
+mi_decl_noinline bool _mi_pthread_key_create(_Atomic(pthread_key_t)* pkey, void (*destruct)(void*), void* init);
 
 static inline void* mi_pthread_key_get(pthread_key_t key) {
   #if !MI_PTHREADS_GET_INVALID_KEY_IS_NULL
@@ -716,19 +723,16 @@ static inline void* mi_pthread_key_get(pthread_key_t key) {
   return pthread_getspecific(key);
 }
 
-static inline bool mi_pthread_key_set(pthread_key_t* pkey, void* val) {
-  if mi_likely(*pkey!=MI_PTHREAD_KEY_INVALID) { pthread_setspecific(*pkey,val); return true; }
+static inline bool mi_pthread_key_set(_Atomic(pthread_key_t)* pkey, void* val) {
+  const pthread_key_t key = mi_atomic_load_acquire(pkey);
+  if mi_likely(key!=MI_PTHREAD_KEY_INVALID) { pthread_setspecific(key,val); return true; }
   else if (val!=NULL) { return _mi_pthread_key_create(pkey,NULL,val); }
   else return true;
 }
 
-static inline void mi_pthread_key_delete(pthread_key_t* pkey) {
-  const pthread_key_t key = *pkey;
-  if (key!=MI_PTHREAD_KEY_INVALID) {
-    *pkey = MI_PTHREAD_KEY_INVALID;
-    pthread_key_delete(key);
-  }
-}
+// Deletion is serialized with creation and the initial `pthread_setspecific` (see
+// `src/util/libc.c`), so it is out of line.
+void mi_pthread_key_delete(_Atomic(pthread_key_t)* pkey);
 #endif
 
 

@@ -607,8 +607,9 @@ mi_chunkbin_t mi_bbitmap_debug_get_bin(const mi_bchunkmap_t* chunkmap_bins, size
 // Track the index of the highest chunk that is accessed.
 static void mi_bbitmap_chunkmap_set_max(mi_bbitmap_t* bbitmap, size_t chunk_idx) {
   size_t oldmax = mi_atomic_load_relaxed(&bbitmap->chunk_max_accessed);
-  if mi_unlikely(chunk_idx > oldmax) {
-    mi_atomic_cas_strong_relaxed(&bbitmap->chunk_max_accessed, &oldmax, chunk_idx);
+  // retry until our (higher) index is published: a concurrent lower index update must not drop it
+  while (chunk_idx > oldmax) {
+    if (mi_atomic_cas_strong_relaxed(&bbitmap->chunk_max_accessed, &oldmax, chunk_idx)) break;  // `oldmax` is reloaded on failure
   }
 }
 

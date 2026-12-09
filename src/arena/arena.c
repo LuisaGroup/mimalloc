@@ -846,6 +846,7 @@ static void mi_debug_color(char* buf, size_t* k, mi_ansi_color_t color) {
 
 static int mi_page_commit_usage(mi_page_t* page) {
   const size_t committed_size = mi_page_committed(page);
+  if (committed_size == 0) return 0;  // on-demand committed page that did not commit anything yet
   const size_t used_size = mi_page_used(page) * mi_page_block_size(page);
   return (int)(used_size * 100 / committed_size);
 }
@@ -1096,10 +1097,17 @@ int mi_reserve_huge_os_pages_interleave(size_t pages, size_t numa_nodes, size_t 
 }
 
 int mi_reserve_huge_os_pages(size_t pages, double max_secs, size_t* pages_reserved) mi_attr_noexcept {
-  MI_UNUSED(max_secs);
   _mi_warning_message("mi_reserve_huge_os_pages is deprecated: use mi_reserve_huge_os_pages_interleave/at instead\n");
   if (pages_reserved != NULL) *pages_reserved = 0;
-  int err = mi_reserve_huge_os_pages_interleave(pages, 0, (size_t)(max_secs * 1000.0));
+  // Convert the (deprecated) timeout in seconds to milliseconds without undefined behavior:
+  // a negative or `NaN` timeout means "no timeout" and an infinite or huge timeout is clamped so the
+  // conversion to `size_t` stays in range (C11 6.3.1.4: out of range conversions are undefined).
+  size_t timeout_msecs = 0;
+  if (max_secs > 0.0) {
+    const double msecs = (max_secs >= 1e15 ? 1e15 : max_secs * 1000.0);  // 1e15 msecs ~ 31000 years
+    timeout_msecs = (size_t)msecs;
+  }
+  int err = mi_reserve_huge_os_pages_interleave(pages, 0, timeout_msecs);
   if (err==0 && pages_reserved!=NULL) *pages_reserved = pages;
   return err;
 }

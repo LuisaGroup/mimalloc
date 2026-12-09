@@ -48,11 +48,12 @@ static const mi_thread_locals_t mi_thread_locals_empty = mi_init_struct_zero;
   initially `NULL` (where `name_get` returns the `initval` instead).
 ----------------------------------------------------------- */
 
-#if MI_USE_PTHREADS && (MI_TLS_MODEL_PTHREADS || defined(__APPLE__))   // macOS has fast pthreads
-#define MI_USE_OS_KEYS          1
-typedef pthread_key_t           mi_os_key_t;
-#define MI_OS_KEY_INVALID       MI_PTHREAD_KEY_INVALID
-#define mi_os_key_get(key)      mi_pthread_key_get(key)
+#if MI_USE_PTHREADS && (MI_TLS_MODEL_PTHREADS || defined(__APPLE__)) // macOS has fast pthreads
+#define MI_USE_OS_KEYS 1
+#define MI_OS_KEY_IS_ATOMIC 1  // keys are created lazily by racing threads (see `_mi_pthread_key_create`)
+typedef pthread_key_t mi_os_key_t;
+#define MI_OS_KEY_INVALID MI_PTHREAD_KEY_INVALID
+#define mi_os_key_get(key) mi_pthread_key_get(key)
 #define mi_os_key_set(pkey,val) mi_pthread_key_set(pkey,val)
 #define mi_os_key_delete(pkey)  mi_pthread_key_delete(pkey)
 #elif MI_TLS_MODEL_WIN32 // as `__thread` may be emulated (MinGW) and freed before the thread detach callback

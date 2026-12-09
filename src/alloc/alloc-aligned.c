@@ -66,20 +66,41 @@ static mi_decl_noinline void* mi_theap_malloc_zero_aligned_at_overalloc(mi_theap
     // use OS allocation for large alignments (or an arena if OS allocation is not allowed) and allocate inside a singleton page
     // This can support alignments >= MI_PAGE_ALIGN by ensuring the object can be aligned
     // in the first (and single) page such that the page info is `MI_PAGE_ALIGN` bytes before it (and can be found in the page map).
-    if mi_unlikely(offset != 0) {
-      // todo: cannot support offset alignment for very large alignments yet
-      _mi_error_message(EOVERFLOW, "aligned allocation with a large alignment cannot be used with an alignment offset (size %zu, alignment %zu, offset %zu)\n", size, alignment, offset);
+    // An alignment offset is supported as well: the singleton places the block such that `block_start + offset`
+    // is aligned (`arena/arena-page-alloc.c:mi_arenas_page_alloc_fresh`), i.e. the returned block start is
+    // the aligned pointer itself (`adjust == 0`). This requires the offset to satisfy the layout invariants
+    // that `_mi_arenas_page_alloc` asserts:
+    //  - it must fit in the packed `mi_singleton_align_t` and keep the page meta data in front of the
+    //    block (`offset <= MI_PAGE_ALIGN - mi_page_info_size()`), and
+    //  - it must be a multiple of `MI_PAGE_OSPAGE_BLOCK_ALIGN2` (4 KiB) as the first block of a singleton
+    //    page must stay naturally aligned (`mi_natural_alignment_of_size` of a page-rounded block size is
+    //    4 KiB or less) and 16-byte aligned for the free list links.
+    // Aligning by a multiple of the alignment is a no-op for the address arithmetic, so it is folded away.
+    const size_t align_offset = (offset >= alignment ? offset % alignment : offset);
+    if mi_unlikely(align_offset != 0 && (align_offset % MI_PAGE_OSPAGE_BLOCK_ALIGN2 != 0 ||
+                                         align_offset > MI_PAGE_ALIGN - mi_page_info_size())) {
+      _mi_error_message(EOVERFLOW, "aligned allocation with a large alignment cannot be used with this alignment offset (size %zu, alignment %zu, offset %zu)\n", size, alignment, offset);
       errno = EINVAL;
       return NULL;
     }
     oversize = (size <= MI_SMALL_SIZE_MAX ? MI_SMALL_SIZE_MAX + 1 /* ensure we use generic malloc path */ : size);
-    singleton_align = mi_singleton_align(alignment, 0, zero, false);
+    if (oversize <= align_offset) { oversize = align_offset + 1; }  // invariant: `block_align_offset < block_size` (see `_mi_arenas_page_alloc`)
+    singleton_align = mi_singleton_align(alignment, align_offset, zero, false);
   }
   else {
     // otherwise over-allocate
     mi_assert_internal(size <= (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE) && alignment <= MI_PAGE_MAX_OVERALLOC_ALIGN);
-    mi_assert_internal(size < SIZE_MAX - alignment); // `oversize` cannot overflow
-    oversize = (size < MI_MAX_ALIGN_SIZE ? MI_MAX_ALIGN_SIZE : size) + alignment - 1;  // adjust for size <= 16; with size 0 and alignment 64k, we would allocate a 64k block and pointing just beyond that.
+    mi_assert_internal(alignment > 0 && alignment <= MI_PAGE_MAX_OVERALLOC_ALIGN); // `alignment - 1` cannot overflow
+    const size_t base = (size < MI_MAX_ALIGN_SIZE ? MI_MAX_ALIGN_SIZE : size);  // adjust for size <= 16; with size 0 and alignment 64k, we would allocate a 64k block and pointing just beyond that.
+    // The over-allocated request must still fit in the maximum allocatable size: a valid `size` can be within
+    // `MI_MAX_ALLOC_SIZE` bytes of the limit while `base + alignment - 1` would overflow it (and previously
+    // saturated to an unrelated error in the generic path). Reject it explicitly instead (no wrap-around).
+    if mi_unlikely(base > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE) - (alignment - 1)) {
+      _mi_error_message(EOVERFLOW, "aligned allocation request is too large (size %zu, alignment %zu)\n", size, alignment);
+      errno = ENOMEM;
+      return NULL;
+    }
+    oversize = base + alignment - 1;
   }
   void* const p = _mi_theap_malloc_with_profile_info(theap, oversize, singleton_align, &page, size, alignment, offset);
   if (p == NULL) return NULL;
@@ -365,13 +386,29 @@ static void* mi_theap_realloc_zero_aligned_at(mi_theap_t* theap, void* p, size_t
     return _mi_theap_realloc_zero(theap,p,oldsize,newsize,zero);
   }
   if (p == NULL) return mi_theap_malloc_zero_aligned_at(theap,newsize,alignment,offset,zero,NULL);
+  // `mi_usable_size` validates the pointer (it goes through `mi_ptr_page_validate`, see
+  // `alloc/free.c:mi_ptr_page_is_valid_ex`) and returns 0 for an invalid pointer in checked and secure
+  // builds. `mi_ptr_page` alone does not validate (with `MI_PAGE_META_IS_ALIGNED` it derives a
+  // plausible page meta-data address from *any* pointer), so bail out here instead of deriving a page
+  // from an invalid pointer -- `alloc/alloc.c:mi_theap_realloc_zero_ex` rejects it the same way.
   const size_t size = mi_usable_size(p);
+  if mi_unlikely(size == 0) {
+    _mi_error_message(EINVAL, "reallocation of an invalid pointer (%p)\n", p);
+    errno = EINVAL;
+    return NULL;
+  }
   if (oldsize > size) { oldsize = size; }
   const mi_page_t* const page = mi_ptr_page(p);
   if (mi_realloc_is_in_place(page,size,newsize) && ((mi_addr(p) + offset) & (alignment-1)) == 0 &&
       theap != NULL && mi_page_heap(page) == mi_theap_heap_peek(theap)) {
     // reallocation still fits, is aligned, in the same heap, and has not too much waste
-    if (zero && newsize > oldsize) { mi_memzero((uint8_t*)p + oldsize, size - oldsize); }
+    if (zero && newsize > oldsize) {
+      // Do not fault in (and dirty) the tail that is reset right after: `mi_realloc_shrink_in_place`
+      // resets [newsize, usable) for huge blocks, which makes those bytes read back as zero anyway.
+      // Otherwise keep zeroing up to the usable size (see issue #763).
+      const size_t zero_end = (mi_realloc_will_reset_tail(page, newsize, size) ? newsize : size);
+      mi_memzero((uint8_t*)p + oldsize, zero_end - oldsize);
+    }
     mi_realloc_shrink_in_place(page, p, newsize, size);
     return mi_ptr_bounded(p, mi_bounds_user_size(newsize));
   }
@@ -381,10 +418,13 @@ static void* mi_theap_realloc_zero_aligned_at(mi_theap_t* theap, void* p, size_t
     void* const newp = mi_theap_malloc_zero_aligned_at(theap,newsize,alignment,offset,false/*zero?*/,&newpage);
     if (newp != NULL) {
       const size_t copy_size = (newsize > oldsize ? oldsize : newsize);
-      const size_t usable    = _mi_page_usable_size(newpage,newp);
+      const size_t usable = _mi_page_usable_size(newpage,newp);
       mi_assert_internal(usable >= newsize); // use usable for zero'ing, issue #763
       if (zero && usable > copy_size) {
         mi_memzero((uint8_t*)newp + copy_size, usable - copy_size);
+      }
+      else if (newsize == 0) {
+        ((uint8_t*)newp)[0] = 0; // work around for applications that expect zero-reallocation to be zero initialized (issue #725)
       }
       mi_memcpy(newp, p, copy_size); // cannot be aligned due to abitrary offset... (todo: require offset to be a multiple of sizeof(void*)?)
       mi_free(p); // only free if successful
