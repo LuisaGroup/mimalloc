@@ -55,16 +55,26 @@ typedef pthread_key_t           mi_os_key_t;
 #define mi_os_key_get(key)      mi_pthread_key_get(key)
 #define mi_os_key_set(pkey,val) mi_pthread_key_set(pkey,val)
 #define mi_os_key_delete(pkey)  mi_pthread_key_delete(pkey)
-#elif MI_TLS_MODEL_WIN32        // as `__thread` may be emulated (MinGW) and freed before the thread detach callback
-#define MI_USE_OS_KEYS          1
-typedef DWORD                   mi_os_key_t;
-#define MI_OS_KEY_INVALID       MI_WIN_TLS_KEY_INVALID
-#define mi_os_key_get(key)      mi_win_tls_key_get(key)
+#elif MI_TLS_MODEL_WIN32 // as `__thread` may be emulated (MinGW) and freed before the thread detach callback
+#define MI_USE_OS_KEYS 1
+#define MI_OS_KEY_IS_ATOMIC 1  // keys are created lazily by racing threads (see `_mi_win_tls_key_create`)
+typedef size_t mi_os_key_t;      // holds a DWORD TLS index (size_t as MSVC C atomics are `uintptr_t` typed)
+#define MI_OS_KEY_INVALID MI_WIN_TLS_KEY_INVALID
+#define mi_os_key_get(key) mi_win_tls_key_get(key)
 #define mi_os_key_set(pkey,val) mi_win_tls_key_set(pkey,val)
 #define mi_os_key_delete(pkey)  _mi_win_tls_key_delete(pkey)
 #endif
 
-#if MI_USE_OS_KEYS
+#if MI_USE_OS_KEYS && MI_OS_KEY_IS_ATOMIC
+// the key is read on every thread local access and written when it is created (lazily, by a racing thread)
+#define mi_define_thread_local(tp,name,initval,tag) \
+  static _Atomic(mi_os_key_t) __##name##_key = MI_ATOMIC_VAR_INIT(MI_OS_KEY_INVALID); \
+  static inline tp   name##_peek(void)    { return (tp)mi_tls_auth(mi_ptr_signed_from_ptr(void,mi_os_key_get(mi_atomic_load_acquire(&__##name##_key))),tag); } \
+  static inline tp   name##_get(void)     { tp result = name##_peek(); return (result!=NULL ? result : initval); } \
+  static inline bool name##_set(tp val)   { return mi_os_key_set(&__##name##_key,mi_ptr_signed_as_ptr(void,mi_tls_sign(val,tag))); } \
+  static inline void name##_delete(void)  { mi_os_key_delete(&__##name##_key); }
+
+#elif MI_USE_OS_KEYS
 #define mi_define_thread_local(tp,name,initval,tag) \
   static mi_os_key_t __##name##_key = MI_OS_KEY_INVALID; \
   static inline tp   name##_peek(void)    { return (tp)mi_tls_auth(mi_ptr_signed_from_ptr(void,mi_os_key_get(__##name##_key)),tag); } \
@@ -259,10 +269,19 @@ void _mi_thread_locals_done(void) {
   mi_lock(&_mi_process.thread_locals_lock) {
     mi_bitmap_t* const slots = mi_thread_locals_free();
     if (slots!=NULL) {
-      _mi_meta_free(_mi_subproc_main(), slots, mi_process_get_sealed()->thread_locals_memid);
+      const mi_memid_t memid = mi_process_get_sealed()->thread_locals_memid;
+      // clear the process state first: a late heap destruction (C++ static destructor, DLL unload)
+      // can still call `_mi_thread_local_free`/`_mi_thread_local_create` and must not touch the
+      // freed bitmap (see also issue #1518 for the thread local keys).
+      mi_process_sealed_t* const sealed = _mi_process_unseal();
+      sealed->thread_locals_free = NULL;
+      sealed->thread_locals_memid = _mi_memid_none();
+      _mi_process_seal();
+      _mi_meta_free(_mi_subproc_main(), slots, memid);
     }
   }
   mi_lock_done(&_mi_process.thread_locals_lock);
+  mi_lock_init(&_mi_process.thread_locals_lock);  // keep the lock usable for late thread/heap done callbacks
   mi_thread_locals_delete();
   mi_slot_fast_delete();
 }

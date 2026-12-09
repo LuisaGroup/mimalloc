@@ -373,15 +373,23 @@ static inline mi_ptr_signed(mi_theap_t) mi_prim_theap_cached_raw(void) {
 #define MI_TLS_DIRECT_SLOTS      (64)
 #define MI_TLS_EXPANSION_SLOTS   (1024)
 
+// Slot value when no TLS slot could be allocated (or after `_mi_tls_slots_done`): it must never
+// alias a real TEB slot -- in particular not slot 5 (`NtTib.ArbitraryUserPointer`).
+// Reading a theap for this slot returns NULL so threads fall back to the (slow) thread-init path.
+#define MI_TLS_ERROR_SLOT        ((size_t)-1)
+#define MI_TLS_ERROR_EXPANSION_SLOT ((size_t)-1)
+
 // Win32 TLS keys for `util/threadlocal.c`; with MinGW `__thread` is emulated and can be unavailable
 // in the thread detach callback (issue #1538). Created lazily, like `mi_pthread_key_set`.
 #define MI_WIN_TLS_KEY_INVALID   TLS_OUT_OF_INDEXES
 
-mi_decl_noinline bool _mi_win_tls_key_create(DWORD* pkey, void* init);
-void _mi_win_tls_key_delete(DWORD* pkey);
+// The keys are `size_t` atomics (like `_mi_theap_default_slot`) as MSVC C atomic operations are typed
+// by `uintptr_t`. They hold a `DWORD` TLS index (or `MI_WIN_TLS_KEY_INVALID`).
+mi_decl_noinline bool _mi_win_tls_key_create(_Atomic(size_t)* pkey, void* init);
+void _mi_win_tls_key_delete(_Atomic(size_t)* pkey);
 
 // read the TEB directly as `TlsGetValue` resets the last error
-static inline void* mi_win_tls_key_get(DWORD key) {
+static inline void* mi_win_tls_key_get(size_t key) {
   if mi_likely(key < MI_TLS_DIRECT_SLOTS) return mi_prim_tls_slot(MI_TLS_DIRECT_FIRST + key);
   void** const eslots = (void**)mi_prim_tls_slot(MI_TLS_EXPANSION_SLOT);  // allocated on the first `TlsSetValue` in this thread
   if mi_unlikely(key == MI_WIN_TLS_KEY_INVALID) return NULL;
@@ -389,8 +397,9 @@ static inline void* mi_win_tls_key_get(DWORD key) {
   return eslots[key - MI_TLS_DIRECT_SLOTS];
 }
 
-static inline bool mi_win_tls_key_set(DWORD* pkey, void* val) {
-  if mi_likely(*pkey!=MI_WIN_TLS_KEY_INVALID) { return (TlsSetValue(*pkey,val) != 0); }
+static inline bool mi_win_tls_key_set(_Atomic(size_t)* pkey, void* val) {
+  const size_t key = mi_atomic_load_acquire(pkey);
+  if mi_likely(key!=(size_t)MI_WIN_TLS_KEY_INVALID) { return (TlsSetValue((DWORD)key,val) != 0); }
   else if (val!=NULL) { return _mi_win_tls_key_create(pkey,val); }
   else return true;
 }
@@ -402,6 +411,7 @@ extern mi_decl_hidden _Atomic(size_t) _mi_theap_cached_expansion_slot;
 
 static inline mi_ptr_signed(mi_theap_t) mi_prim_theap_default_raw(void) {
   const size_t slot = mi_atomic_load_relaxed(&_mi_theap_default_slot);
+  if mi_unlikely(slot == MI_TLS_ERROR_SLOT) return mi_ptr_signed_null(mi_theap_t);  // no TLS slot allocated (yet)
   void* theap = mi_prim_tls_slot(slot);
   #if !MI_WIN_DIRECT_TLS
   if mi_unlikely(slot==MI_TLS_EXPANSION_SLOT) {       // in TlsExpansionSlots ?
@@ -416,6 +426,7 @@ static inline mi_ptr_signed(mi_theap_t) mi_prim_theap_default_raw(void) {
 
 static inline mi_ptr_signed(mi_theap_t) mi_prim_theap_cached_raw(void) {
   const size_t slot = mi_atomic_load_relaxed(&_mi_theap_cached_slot);
+  if mi_unlikely(slot == MI_TLS_ERROR_SLOT) return mi_ptr_signed_null(mi_theap_t);  // no TLS slot allocated (yet)
   void* theap = mi_prim_tls_slot(slot);
   #if !MI_WIN_DIRECT_TLS
   if mi_unlikely(slot==MI_TLS_EXPANSION_SLOT) {       // in TlsExpansionSlots ?

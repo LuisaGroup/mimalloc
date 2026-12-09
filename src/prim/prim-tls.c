@@ -68,9 +68,8 @@ mi_thread_id_t _mi_thread_id(void) mi_attr_noexcept {
 #define MI_TLS_INITIAL_EXPANSION_SLOT   (MI_TLS_EXPANSION_SLOTS-1)  // unused
 #endif
 
-// in case of errors assign fixed slots (but since we use EFAULT the program should fail anyways)
-#define MI_TLS_ERROR_SLOT               (5)   // arbitrary user pointer
-#define MI_TLS_ERROR_EXPANSION_SLOT     (7)   // environment pointer (only used for OS/2 emulation)
+// In case of errors (no free TLS slot, or after `_mi_tls_slots_done`) the slots are set to
+// `MI_TLS_ERROR_SLOT` (see `prim-tls.h`) which never aliases a real TEB field.
 
 
 mi_decl_hidden mi_decl_cache_align _Atomic(size_t) _mi_theap_default_slot = MI_ATOMIC_VAR_INIT(MI_TLS_INITIAL_SLOT);
@@ -140,7 +139,8 @@ void _mi_tls_slots_done(void) {
 }
 
 static void mi_win_tls_slot_set(size_t slot, size_t extended_slot, void* value) {
-  mi_assert_internal((slot >= MI_TLS_DIRECT_FIRST && slot < MI_TLS_DIRECT_FIRST + MI_TLS_DIRECT_SLOTS) || slot == MI_TLS_EXPANSION_SLOT);
+  mi_assert_internal((slot >= MI_TLS_DIRECT_FIRST && slot < MI_TLS_DIRECT_FIRST + MI_TLS_DIRECT_SLOTS) || slot == MI_TLS_EXPANSION_SLOT || slot == MI_TLS_ERROR_SLOT);
+  if mi_unlikely(slot == MI_TLS_ERROR_SLOT) return;  // no TLS slot available: never write into an unrelated TEB field
   if (slot < MI_TLS_DIRECT_FIRST + MI_TLS_DIRECT_SLOTS) {
     mi_prim_tls_slot_set(slot, value);
   }
@@ -151,23 +151,25 @@ static void mi_win_tls_slot_set(size_t slot, size_t extended_slot, void* value) 
 }
 
 // keys are created lazily on first use so multiple threads can race to create the same key
-mi_decl_noinline bool _mi_win_tls_key_create(DWORD* pkey, void* init) {
+mi_decl_noinline bool _mi_win_tls_key_create(_Atomic(size_t)* pkey, void* init) {
   static mi_lock_t key_lock = MI_LOCK_INITIALIZER;
   mi_lock(&key_lock) {
-    if (*pkey == MI_WIN_TLS_KEY_INVALID) { *pkey = TlsAlloc(); }
+    if (mi_atomic_load_relaxed(pkey) == (size_t)MI_WIN_TLS_KEY_INVALID) {
+      mi_atomic_store_release(pkey, (size_t)TlsAlloc());
+    }
   }
-  if mi_unlikely(*pkey == MI_WIN_TLS_KEY_INVALID) {
+  const size_t key = mi_atomic_load_acquire(pkey);
+  if mi_unlikely(key == (size_t)MI_WIN_TLS_KEY_INVALID) {
     _mi_error_message(ENOMEM, "unable to allocate a thread local variable (error %lu)\n", GetLastError());
     return false;
   }
   return mi_win_tls_key_set(pkey, init);
 }
 
-void _mi_win_tls_key_delete(DWORD* pkey) {
-  const DWORD key = *pkey;
-  if (key!=MI_WIN_TLS_KEY_INVALID) {
-    *pkey = MI_WIN_TLS_KEY_INVALID;
-    TlsFree(key);  // also clears the slot in all threads
+void _mi_win_tls_key_delete(_Atomic(size_t)* pkey) {
+  const size_t key = mi_atomic_exchange_relaxed(pkey, (size_t)MI_WIN_TLS_KEY_INVALID);
+  if (key != (size_t)MI_WIN_TLS_KEY_INVALID) {
+    TlsFree((DWORD)key);  // also clears the slot in all threads
   }
 }
 

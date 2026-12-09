@@ -27,8 +27,11 @@ on_load(function(target)
 	target:add("includedirs", rela("include"), {
 		public = true
 	})
-	target:add("defines", "MI_SHARED_LIB", {public = true})
-	target:add("defines", "MI_XMALLOC=1", "MI_WIN_NOREDIRECT", "MI_SHARED_LIB_EXPORT")
+	-- This is an object target whose objects are merged into the final image (like the CMake
+	-- `mimalloc-static` target), so mimalloc is always linked statically: do not define
+	-- `MI_SHARED_LIB`/`MI_SHARED_LIB_EXPORT` (that would make the API `__declspec(dllimport)` in
+	-- consumers and `dllexport` here, giving LNK4217 "locally defined symbol imported" warnings).
+	target:add("defines", "MI_XMALLOC=1", "MI_WIN_NOREDIRECT")
 	if is_plat("windows") then
 		target:add("syslinks","advapi32", "bcrypt", {public = true})
 		target:add("defines", "_CRT_SECURE_NO_WARNINGS")

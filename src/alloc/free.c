@@ -848,7 +848,6 @@ static void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t*
 // ------------------------------------------------------
 
 static void mi_free_batch_publish(mi_theap_t* theap, mi_free_batch_entry_t* batch) {
-  MI_UNUSED_RELEASE(theap);
   mi_page_t* const page = batch->page;
   if (page == NULL) return;
   mi_assert_internal(mi_page_heap(page) == mi_theap_heap(theap));
@@ -858,6 +857,10 @@ static void mi_free_batch_publish(mi_theap_t* theap, mi_free_batch_entry_t* batc
   batch->count = 0;
   batch->page = NULL;
   batch->head = batch->tail = NULL;
+  // the published blocks are no longer queued in this theap (and must not trigger a full collection)
+  const size_t size = count * mi_page_block_size(page);
+  mi_assert_internal(theap->free_batch.batched_total >= size);
+  theap->free_batch.batched_total -= (theap->free_batch.batched_total >= size ? size : theap->free_batch.batched_total);
   // const bool allow_reclaim = (theap->tld != NULL && theap->tld->thread_id == _mi_prim_thread_id());
   mi_free_block_mt_publish_n(page, head, tail, count, true);
 }
@@ -930,7 +933,12 @@ static inline void mi_free_block_mt_batch_in(mi_theap_t* theap, mi_page_t* page,
     mi_free_block_mt_publish(page, block, block, true);
     return;
   }
-  uintptr_t key = (uintptr_t)page / MI_SMALL_PAGE_SIZE;
+  // Hash the page meta-data address into a batch slot. The page meta-data can be tightly packed
+  // (`MI_PAGE_META_IS_SEPARATED`/`MI_PAGE_META_IS_ALIGNED` place all arena pages in one array at
+  // `sizeof(mi_page_t)` stride) so scale by `sizeof(mi_page_t)` instead of `MI_SMALL_PAGE_SIZE`:
+  // dividing by 64KiB discards the address bits that distinguish such pages and maps them all
+  // onto a single slot (collapsing the batches into 1-block publications).
+  uintptr_t key = (uintptr_t)page / sizeof(mi_page_t);
   key ^= key >> 9;
   key ^= key >> 17;
   mi_free_batch_entry_t* const batch = &theap->free_batch.entries[key & (MI_FREE_BATCH_COUNT - 1)];
